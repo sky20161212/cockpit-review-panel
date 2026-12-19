@@ -40,17 +40,27 @@
 | 标签 | 对照当前标签和建议，查看判断依据、选中预览、确认写入、回读和可用的回滚记录 |
 | 调度 | 核对服务池、暂停状态、五小时和周额度、配置下限及闲置账号 |
 | 历史、设置 | 对比快照、调整分级阈值、设置定时评估与匿名提醒 |
-| 导出 | 按当前真实标签导出逐行邮箱 TXT，或按快照范围生成默认匿名的 Excel。源码版还可生成离线 HTML |
+| 导出 | 按当前真实标签导出邮箱 TXT，或明确确认后导出邮箱、密码、2FA 三列资料。也可按快照生成默认匿名的 Excel |
 
 ## 按标签导出邮箱
 
 1. 在面板上方点 **按标签导出邮箱**。确认周围环境适合显示自定义标签名后，点 **查看本机真实标签**。
 2. 选一个标签或 **（无标签账号）**。先核对账号数、去重后邮箱数和跳过的记录。这里使用 Cockpit 当前已导入的 Codex 账号，包含池外账号，与评估快照、页面筛选和建议标签相互独立。
-3. 勾选确认，点 **下载 TXT**。浏览器保存 `cockpit-emails.txt`，UTF-8 编码，每行一个完整邮箱。程序忽略大小写去重，排除 API Key 配置和无效邮箱。下载前会重读名册，如成员、标签或邮箱有变化，需要刷新后再确认。
+3. 选择 **仅邮箱** 或 **邮箱----密码----2FA密钥**，勾选对应确认后点 **下载 TXT**。默认仅邮箱，保存为 `cockpit-emails.txt`；三列资料保存为 `cockpit-accounts.txt`。两个格式均为 UTF-8，每个账号一行，排除 API Key 配置和无效邮箱。下载前会重读名册，如成员、标签或邮箱有变化，需要刷新后再确认。
 
 ![合成示例，四个账号中跳过一个 API Key 和一个重复地址，得到两个邮箱](docs/images/tag-emails.png)
 
-预览只显示标签名称和数量。下载文件中只有邮箱，不含密码、2FA 密钥或令牌。浏览器下载由本机服务在内存中生成，不会另存到评估历史中。关闭窗口后，下次导出需要重新确认。
+![三列账号资料导出，使用合成数据展示，预览中不显示密码或密钥](docs/images/tag-credentials.png)
+
+预览只显示标签名称和数量。三列格式通过原生适配器读取该账号在 Cockpit 中**已保存的密码和 2FA 密钥**，不会从 OAuth 令牌推导密码，也不会读取独立的 2FA 保管箱。未保存的字段留空，例如 `demo@example.invalid--------`。仅 OAuth 登录的账号可能没有这两个字段。
+
+```text
+demo@example.invalid----示例密码----示例2FA密钥
+```
+
+邮箱忽略大小写去重；三列资料仅在重复邮箱的密码和 2FA 完全一致时合并，有冲突就停止整批导出。字段含换行、控制字符或 `----` 分隔符，或密码以 `-` 结尾时会停止，避免分隔符歧义；这些情况请使用 Cockpit 原生导出格式。密码原有空格会保留。
+
+三列文件包含明文登录资料，请妥善保管。资料仅在确认后的本机下载请求中读取，不进入普通面板数据、评估历史或任务日志；下载在内存中生成，不额外保存服务器副本。切换格式或重新打开窗口后需要重新确认，导出不需要开启标签写入。
 
 **单独核验授权恢复** 需要用 `--allow-write` 启动。选择“需要重新授权”或“需要重新导入”时，可以另行确认核验并清理这一个标签。核验可能通过 Cockpit 刷新额度，证据不足时保留原标签。操作不会同步其他评级。下载 TXT 本身不会改动标签。
 
@@ -60,6 +70,8 @@
 python export-cockpit-tag-emails.py --list-tags
 python export-cockpit-tag-emails.py --tag "优先复测" --output-dir .\exports
 python export-cockpit-tag-emails.py --untagged --output-dir .\exports
+# 导出登录资料，需显式确认明文保存
+python export-cockpit-tag-emails.py --tag "优先复测" --format credentials --confirm-sensitive-export --output-dir .\exports
 ```
 
 ## 评估方案
@@ -90,6 +102,7 @@ Cockpit CLI + 本机 SQLite 日志 + 原生适配器
 | --- | --- |
 | 查看合成演示 | Windows 10/11 x64、现代浏览器、Release 单 EXE |
 | 按标签下载邮箱 TXT | 本机 Cockpit CLI 和已导入的 Codex 账号，无需 Excel 或 API 服务日志 |
+| 下载邮箱、密码、2FA 三列 TXT | 另需新版原生适配器（单 EXE 已包含）及 Cockpit 账号中保存的对应字段；缺失字段为空 |
 | 评估本机账号 | [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) 及其 CLI，已生成本机 Codex API 服务日志。适配器按 1.6.x 的数据格式实现 |
 | 导出 Excel | 当前用户可启动的桌面版 Microsoft Excel |
 | 从源码运行 | Windows x64、Python 3.10+ 和下列依赖。真实评估还需构建 [Rust 适配器](docs/NATIVE.md) |
@@ -176,7 +189,7 @@ cockpit-review-panel/
 ├── cockpit_review_panel/           # 浏览器界面、指标、隐私、调度、标签操作
 ├── cockpit-service-reliability.py  # 请求归属与首发诊断
 ├── plan-cockpit-member-labels.py   # 分级、预检和变更计划
-├── export-cockpit-tag-emails.py    # 标签计数、去重与逐行邮箱 TXT
+├── export-cockpit-tag-emails.py    # 标签计数、邮箱与三列资料 TXT
 ├── demo-cockpit-review.py          # 合成数据与离线报告
 ├── tests/                          # 隔离测试
 ├── native/                         # 独立的 Rust 标签适配器

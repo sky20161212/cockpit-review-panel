@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -233,6 +234,83 @@ fn read_meta(content: &str) -> R<Value> {
     let rows = ids.iter().map(|id| metadata(id)).collect::<R<Vec<_>>>()?;
     Ok(json!({"rows":rows}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialRequest {
+    id: String,
+    email: String,
+    tags: Vec<String>,
+}
+fn export_requests(content: &str) -> R<Vec<CredentialRequest>> {
+    let rows: Vec<CredentialRequest> =
+        serde_json::from_str(content).map_err(|_| "资料导出请求格式异常")?;
+    let ids: std::collections::HashSet<_> = rows.iter().map(|r| &r.id).collect();
+    ok(
+        !rows.is_empty()
+            && rows.len() <= 10000
+            && ids.len() == rows.len()
+            && rows
+                .iter()
+                .all(|r| valid_id(&r.id) && !r.email.trim().is_empty()),
+        "资料导出账号标识或数量异常",
+    )?;
+    Ok(rows)
+}
+fn saved_field(v: &Value, names: &[&str]) -> R<Value> {
+    let mut saved: Option<&Value> = None;
+    for name in names {
+        if let Some(value) = v.get(*name) {
+            ok(value.is_null() || value.is_string(), "资料字段类型异常")?;
+            if let Some(previous) = saved {
+                ok(previous == value, "资料字段别名冲突")?;
+            }
+            saved = Some(value);
+        }
+    }
+    Ok(saved.cloned().unwrap_or(Value::Null))
+}
+fn credential_projection(r: &CredentialRequest, v: &Value) -> R<Value> {
+    let email = v["email"].as_str().ok_or("账号邮箱格式异常")?;
+    ok(
+        !email
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'),
+        "账号邮箱含控制字符",
+    )?;
+    let live: std::collections::BTreeSet<_> = tags(v)?
+        .into_iter()
+        .filter(|tag| !tag.trim().is_empty())
+        .collect();
+    let expected: std::collections::BTreeSet<_> = r.tags.iter().cloned().collect();
+    ok(
+        v["id"] == r.id
+            && email.trim().to_lowercase() == r.email.to_lowercase()
+            && live == expected,
+        "账号邮箱或标签已变化",
+    )?;
+    ok(
+        matches!(v.get("auth_mode"), None | Some(Value::String(_)))
+            && v.get("auth_mode").is_none_or(|m| m == "oauth")
+            && v["api_key"].is_null()
+            && !v["plan_type"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("API_KEY")),
+        "资料导出不支持此账号类型",
+    )?;
+    Ok(json!({"id":r.id,"email":r.email,
+        "account_password":saved_field(v,&["account_password","accountPassword","password"] )?,
+        "two_factor_secret":saved_field(v,&["two_factor_secret","twoFactorSecret","accountTwoFactorSecret"] )?}))
+}
+fn export_credentials(requests: &[CredentialRequest]) -> R<Value> {
+    // Use the same supported read-only storage path as metadata. Only this
+    // explicit command projects saved login fields; tokens are never returned.
+    let rows = requests
+        .iter()
+        .map(|r| credential_projection(r, &read_item(&r.id)?))
+        .collect::<R<Vec<_>>>()?;
+    Ok(json!({"rows":rows}))
+}
 fn init_local() -> R<()> {
     let dir = PathBuf::from(std::env::var_os("USERPROFILE").ok_or("缺少用户目录")?)
         .join(".cockpit_tools");
@@ -437,6 +515,7 @@ fn selftest() -> R<()> {
     result
 }
 fn synthetic_tests() -> R<()> {
+    credential_tests()?;
     let id = "codex_12345678901234567890123456789012";
     let member = "codex_00000000000000000000000000000000";
     let v = json!({"id":id,"tags":["保留批次","正常使用"],"last_switched_at":1797328319_i64,"opaque":{"nested":[1,2.08,false,null,"模拟字段"]},"quota":{"hourly":67},"note":"与标签无关","reauth_reason":"private_fixture","quota_error":{"code":"private_fixture"}});
@@ -577,6 +656,79 @@ fn synthetic_tests() -> R<()> {
     .map_err(|_| "模拟写入失败")?;
     ok(read_item(id).is_err(), "只读官方账号校验失败")?;
     println!("合成自测通过。");
+    Ok(())
+}
+fn credential_tests() -> R<()> {
+    let id = "codex_ffffffffffffffffffffffffffffffff";
+    let input = json!([{"id":id,"email":"fixture@example.invalid","tags":["合成分组"]}]);
+    let rows = export_requests(&input.to_string())?;
+    let r = &rows[0];
+    let mut account = json!({"id":id,"email":"FIXTURE@example.invalid","tags":["合成分组"],
+        "auth_mode":"oauth","account_password":"SYNTHETIC-PASSWORD","two_factor_secret":"SYNTHETIC-2FA",
+        "tokens":{"access_token":"SYNTHETIC-NOT-EXPORTED"},"note":"SYNTHETIC-NOTE"});
+    fs::write(
+        detail(id),
+        store::serialize_account_file("codex", &account).map_err(|_| "模拟资料编码失败")?,
+    )
+    .map_err(|_| "模拟资料写入失败")?;
+    let before = fs::read(detail(id)).map_err(|_| "模拟资料读取失败")?;
+    let expected = json!({"id":id,"email":r.email,"account_password":"SYNTHETIC-PASSWORD",
+        "two_factor_secret":"SYNTHETIC-2FA"});
+    ok(
+        export_credentials(&rows)? == json!({"rows":[expected]})
+            && fs::read(detail(id)).map_err(|_| "模拟资料回读失败")? == before,
+        "资料投影或只读保证异常",
+    )?;
+    let regular = metadata(id)?.to_string();
+    ok(!regular.contains("SYNTHETIC"), "普通元数据包含资料字段")?;
+    for (field, value) in [
+        ("id", json!("other")),
+        ("email", json!("other@example.invalid")),
+        ("tags", json!([])),
+        ("auth_mode", json!("apikey")),
+        ("account_password", json!(123)),
+        ("two_factor_secret", json!({})),
+        ("password", json!("conflict")),
+        ("twoFactorSecret", json!("conflict")),
+    ] {
+        let mut invalid = account.clone();
+        invalid[field] = value;
+        ok(
+            credential_projection(r, &invalid).is_err(),
+            "未拒绝无效资料或成员变动",
+        )?;
+    }
+    for (canonical, aliases) in [
+        ("account_password", vec!["accountPassword", "password"]),
+        (
+            "two_factor_secret",
+            vec!["twoFactorSecret", "accountTwoFactorSecret"],
+        ),
+    ] {
+        for alias in aliases {
+            let mut changed = account.clone();
+            let value = changed.as_object_mut().unwrap().remove(canonical).unwrap();
+            changed[alias] = value;
+            ok(
+                credential_projection(r, &changed)? == expected,
+                "资料别名不兼容",
+            )?;
+        }
+    }
+    account.as_object_mut().unwrap().remove("account_password");
+    account["two_factor_secret"] = Value::Null;
+    let empty = credential_projection(r, &account)?;
+    ok(
+        empty["account_password"].is_null() && empty["two_factor_secret"].is_null(),
+        "缺失字段未保留为空",
+    )?;
+    ok(
+        export_requests("[]").is_err()
+            && export_requests(&json!([input[0], input[0]]).to_string()).is_err()
+            && export_requests(&json!([{"id":"../bad","email":r.email,"tags":[]}]).to_string())
+                .is_err(),
+        "资料请求边界异常",
+    )?;
     Ok(())
 }
 fn recovery_tests(id: &str, config: &Value, config_path: &Path) -> R<()> {
@@ -803,6 +955,23 @@ fn run() -> R<()> {
     }
     if args == ["selftest"] {
         return selftest();
+    }
+    if args.first().is_some_and(|cmd| cmd == "export-credentials") {
+        ok(
+            args == ["export-credentials", "--confirm-sensitive-export"],
+            "请明确确认导出登录资料",
+        )?;
+        let mut content = String::new();
+        std::io::stdin()
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_string(&mut content)
+            .map_err(|_| "资料导出输入读取失败")?;
+        ok(content.len() <= 4 * 1024 * 1024, "资料导出请求超限")?;
+        let requests = export_requests(&content)?;
+        init_local()?;
+        let result = export_credentials(&requests)?;
+        println!("{}", result);
+        return Ok(());
     }
     if args == ["read-pool"] {
         init_local()?;

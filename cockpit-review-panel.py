@@ -1180,6 +1180,7 @@ def email_action(exporter, session, args):
     required = {
         "emailTags": "list-local-tags",
         "emailTxt": "export-real-emails",
+        "emailCredentialsTxt": "export-account-credentials",
         "emailCleanup": "clean-recovered-tag",
     }
     if act == "emailCleanup":
@@ -1192,6 +1193,8 @@ def email_action(exporter, session, args):
             tag, picked = session.resolve(args.get("key"))
             if act == "emailTxt":
                 return exporter["email_bytes"](picked)
+            if act == "emailCredentialsTxt":
+                return exporter["export_credentials"](picked, tag)
         except exporter["ExportError"] as exc:
             raise Problem(str(exc)) from None
         need(act == "emailCleanup" and tag in exporter["CLEANUP_TAGS"]
@@ -1293,7 +1296,7 @@ def serve(auto_open, open_tag_emails=False):
         def log_message(self, *args):
             pass
 
-        def send(self, code, body, mime="application/json; charset=utf-8", attachment=False):
+        def send(self, code, body, mime="application/json; charset=utf-8", attachment=False, counts=None):
             if isinstance(body, dict):
                 body = json.dumps(body, ensure_ascii=False)
             if isinstance(body, str):
@@ -1311,8 +1314,12 @@ def serve(auto_open, open_tag_emails=False):
                 "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             )
             if attachment:
-                filename = "Cockpit-Emails.txt" if mime.startswith("text/plain") else "Cockpit-Review.xlsx"
+                filename = (attachment if isinstance(attachment, str) else
+                            "Cockpit-Emails.txt" if mime.startswith("text/plain") else "Cockpit-Review.xlsx")
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            if counts is not None:
+                self.send_header("X-Cockpit-Missing-Password", str(counts.missing_password))
+                self.send_header("X-Cockpit-Missing-2FA", str(counts.missing_2fa))
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -1346,10 +1353,12 @@ def serve(auto_open, open_tag_emails=False):
                     payload = packet(args.get("id"), local=args.get("identities") == "local-view")
                     payload["openTagEmails"] = open_tag_emails
                     return self.send(200, payload)
-                if act in ("emailTags", "emailTxt", "emailCleanup"):
+                if act in ("emailTags", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
                     result = email_action(exporter, email_session, args)
                     if act == "emailTxt":
                         return self.send(200, result, "text/plain; charset=utf-8", True)
+                    if act == "emailCredentialsTxt":
+                        return self.send(200, result.contents, "text/plain; charset=utf-8", "cockpit-accounts.txt", result)
                     return self.send(200, result)
                 if act == "scheduleStatus":
                     return self.send(200, safe_status())

@@ -18,6 +18,7 @@ dist/
 Cockpit_Codex_*.txt
 Cockpit-Emails*.txt
 cockpit-emails*.txt
+cockpit-accounts*.txt
 Cockpit标签导出/
 *.csv
 *.tmp

@@ -30,6 +30,7 @@ const tagEmailDialog = (() => {
   const item = session.items.get($('emailTag').value)
   const busy = session.busy
   $('emailTag').disabled = busy || !session.items.size
+  $('emailFormat').disabled = busy || session.confirming || !item?.emails
   $('emailListButton').disabled = busy
   $('emailConsent').disabled = busy || !item?.emails || session.confirming
   $('emailDownload').disabled = $('emailConsent').disabled || !$('emailConsent').checked
@@ -60,20 +61,36 @@ const tagEmailDialog = (() => {
   controls(session)
  }
 
+ function formatChanged(session) {
+  const credentials = $('emailFormat').value === 'credentials'
+  $('emailConsent').checked = false
+  $('emailFormatHint').hidden = !credentials
+  $('emailConsentText').textContent = credentials
+   ? '我确认下载含登录密码和 2FA 密钥的明文 TXT 文件（UTF-8）'
+   : '我确认下载含完整邮箱的 TXT 文件（UTF-8）'
+  controls(session)
+ }
+
  function open() {
   if (offline || d?.demo || $('modal').open) return
   if (cleanupPending) return notify('上一次授权核验仍在进行，请稍后再打开。')
   discard()
   const session = current = {items: new Map(), busy: false, confirming: false}
   const body = `
-   <p>从本机当前名册选择一个标签，每行导出一个邮箱。自定义标签名可能包含姓名、邮箱或团队名。</p>
+   <p>从本机当前名册选择一个标签，按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
    <div id="emailTools">
     <div class="inline">${btn('emailTags','查看本机真实标签','eye','btn tiny','id="emailListButton"')}</div>
     <div id="emailPicker" hidden>
      <label for="emailTag">选择标签</label>
      <select id="emailTag"><option value="">请选择一个标签</option></select>
      <div id="emailPreview" hidden></div>
-     <label class="radioRow identity"><input type="checkbox" id="emailConsent" disabled><span>我确认下载含完整邮箱的 TXT 文件（UTF-8）</span></label>
+     <label for="emailFormat">导出格式</label>
+     <select id="emailFormat" disabled>
+      <option value="emails">仅邮箱</option>
+      <option value="credentials">邮箱----密码----2FA密钥</option>
+     </select>
+     <p id="emailFormatHint" hidden>缺失字段留空。同一邮箱的资料冲突、字段含换行或 <code>----</code>、密码以 <code>-</code> 结尾时会停止导出，避免错位。预览仅显示数量，密码和 2FA 密钥仅写入下载文件。</p>
+     <label class="radioRow identity"><input type="checkbox" id="emailConsent" disabled><span id="emailConsentText">我确认下载含完整邮箱的 TXT 文件（UTF-8）</span></label>
     </div>
     <section id="emailCleanupSection" hidden>
      <h3>核验授权恢复</h3>
@@ -89,6 +106,7 @@ const tagEmailDialog = (() => {
    </div>`
   modal('按标签导出邮箱', body, btn('close','关闭') + btn('emailTxt','下载 TXT','down','btn primary','id="emailDownload" disabled'))
   $('emailTag').onchange = () => selectionChanged(session)
+  $('emailFormat').onchange = () => formatChanged(session)
   $('emailConsent').onchange = () => controls(session)
   $('emailListButton').focus()
  }
@@ -131,11 +149,14 @@ const tagEmailDialog = (() => {
  async function downloadTxt(session) {
   const key = $('emailTag').value
   if (!session.items.get(key)?.emails || !$('emailConsent').checked || session.confirming) return
+  const credentials = $('emailFormat').value === 'credentials'
+  const action = credentials ? 'emailCredentialsTxt' : 'emailTxt'
+  const confirm = credentials ? 'export-account-credentials' : 'export-real-emails'
   session.busy = true
   controls(session)
   $('emailStatus').textContent = '正在生成 TXT…'
   try {
-   const blob = await api('emailTxt', {key, confirm: 'export-real-emails'}, true)
+   const blob = await api(action, {key, confirm}, true)
    if (!visible(session)) return
    if (!blob.size) {
     await list(session, '当前已无可导出的邮箱。')
@@ -145,7 +166,7 @@ const tagEmailDialog = (() => {
    const link = document.createElement('a')
    try {
     link.href = url
-    link.download = 'cockpit-emails.txt'
+    link.download = credentials ? 'cockpit-accounts.txt' : 'cockpit-emails.txt'
     document.body.append(link)
     link.click()
    } finally {
@@ -154,11 +175,13 @@ const tagEmailDialog = (() => {
    }
    $('modal').close()
    discard()
-   notify('已开始下载邮箱 TXT。')
+   notify(credentials ? '已开始下载账号资料 TXT。' : '已开始下载邮箱 TXT。')
   } catch {
    if (visible(session)) {
     $('emailConsent').checked = false
-    $('emailStatus').textContent = '导出失败。请刷新标签列表，核对数量后重试。'
+    $('emailStatus').textContent = credentials
+     ? '导出失败。请刷新标签列表，并检查本机名册中的资料冲突或格式问题。'
+     : '导出失败。请刷新标签列表，核对数量后重试。'
    }
   } finally {
    if (visible(session)) {

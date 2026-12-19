@@ -1,8 +1,10 @@
 /* V2 controls use the existing compact desktop and mobile layout. */
 #emailTools [hidden]{display:none!important}
 #emailPicker{margin-top:16px}
-#emailPicker>label:first-child{display:block;margin-bottom:5px;font-weight:600}
-#emailTag{max-width:100%;width:100%}
+#emailPicker>label[for]{display:block;margin-bottom:5px;font-weight:600}
+#emailPicker>select{max-width:100%;width:100%}
+#emailPicker>label[for="emailFormat"]{margin-top:12px}
+#emailFormatHint{margin-top:8px}
 #emailPreview{margin:9px 0 13px}
 #emailCleanupSection{margin-top:18px;padding-top:5px;border-top:1px solid var(--line)}
 #emailCleanupConfirm{border-left:3px solid #d5964b;padding-left:12px}

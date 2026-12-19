@@ -1,8 +1,9 @@
 """Offline regression suite. Use --root to test a separate checkout on Windows."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TAGGED = "研究批次"
 UNTAGGED = "（无标签账号）"
 RECOVERED = "需要重新授权"
+CREDENTIAL_ACTION = "emailCredentialsTxt"
+CREDENTIAL_CONFIRMATION = "export-account-credentials"
 
 HTTP_FIXTURE = """
 import json
@@ -29,19 +32,29 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-panel, roster = sys.argv[1:]
+panel, roster, credentials, calls, changed_roster = map(Path, sys.argv[1:])
 
 def unexpected(*args, **kwargs):
     print("Unexpected external operation in offline HTTP test", file=sys.stderr, flush=True)
     raise AssertionError("Unexpected external operation")
 
 def run_cli(argv, **kwargs):
-    expected = [os.environ["COCKPIT_CLI"], "account", "list", "codex", "--json"]
-    if [str(arg) for arg in argv] != expected:
+    command = [str(arg) for arg in argv]
+    if command == [os.environ["COCKPIT_CLI"], "account", "list", "codex", "--json"]:
+        return subprocess.CompletedProcess(argv, 0, roster.read_text(encoding="utf-8"), "")
+    backend = [os.environ["COCKPIT_REVIEW_BACKEND"], "export-credentials", "--confirm-sensitive-export"]
+    if command != backend or not credentials.is_file():
         unexpected()
-    return subprocess.CompletedProcess(argv, 0, Path(roster).read_text(encoding="utf-8"), "")
+    with calls.open("ab") as marker:
+        marker.write(b".")
+    rows = json.loads(credentials.read_text(encoding="utf-8"))
+    requested = {row["id"] for row in json.loads(kwargs["input"])}
+    if changed_roster.is_file():
+        changed_roster.replace(roster)
+    selected = [row for row in rows if row["id"] in requested]
+    return subprocess.CompletedProcess(argv, 0, json.dumps({"rows": selected}), "")
 
-sys.argv = [panel, "serve", "--no-open"]
+sys.argv = [str(panel), "serve", "--no-open"]
 with (
     patch("subprocess.run", side_effect=run_cli),
     patch("subprocess.Popen", side_effect=unexpected),
@@ -64,6 +77,18 @@ def email_roster():
             for index, (email, plan, tags) in enumerate(entries)]
 
 
+def credential_rows():
+    alice, bob, duplicate, _, _, untagged = email_roster()
+    return [dict(id=account["id"], email=account["email"],
+                 account_password=password, two_factor_secret=secret)
+            for account, password, secret in (
+                (alice, " 密码-fixture ", "TOTP-FIXTURE"),
+                (bob, None, ""),
+                (duplicate, " 密码-fixture ", "TOTP-FIXTURE"),
+                (untagged, "", " 种子-fixture "),
+            )]
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -81,6 +106,7 @@ class ReviewTests(unittest.TestCase):
         })
         guard.start()
         self.addCleanup(guard.stop)
+        Path(os.environ["COCKPIT_REVIEW_BACKEND"]).touch()
         self.ctx = run_path(str(ROOT / "cockpit-review-panel.py"))["collect"].__globals__
         self.ctx["set_write_permission"](False)
 
@@ -163,6 +189,183 @@ class ReviewTests(unittest.TestCase):
         for cell in ("=1+1", "+123", "@test", "-1"):
             self.assertEqual(module["ExcelStyle"].changes_literal(cell), "'" + cell)
 
+    def credential_selection(self, label=TAGGED, accounts=None):
+        exporter = self.ctx["loadmod"]("export-cockpit-tag-emails")
+        roster = {row["id"]: row for row in (email_roster() if accounts is None else accounts)}
+        return exporter, exporter["select"](exporter["normalize_accounts"](roster), label)
+
+    def test_credential_export_formats_utf8_and_counts_unique_missing_fields(self):
+        rows = credential_rows()
+        rows[0]["email"] = "ALICE@example.invalid"
+        exporter, selection = self.credential_selection()
+        output = exporter["credential_bytes"](selection, list(reversed(rows[:3])))
+        self.assertEqual(output.contents, (
+            "alice@example.invalid---- 密码-fixture ----TOTP-FIXTURE\r\n"
+            "bob@example.invalid--------\r\n"
+        ).encode("utf-8"))
+        self.assertEqual((output.count, output.missing_password, output.missing_2fa), (2, 1, 1))
+
+        _, selection = self.credential_selection(None)
+        output = exporter["credential_bytes"](selection, rows[3:])
+        self.assertEqual(output.contents, "untagged@示例.invalid-------- 种子-fixture \r\n".encode("utf-8"))
+        self.assertEqual((output.count, output.missing_password, output.missing_2fa), (1, 1, 0))
+
+    def test_credential_export_requires_exact_selected_identities_and_fields(self):
+        exporter, selection = self.credential_selection()
+        alice, bob, duplicate, unrelated = credential_rows()
+        wrong_email = dict(bob, email="wrong@example.invalid")
+        extra_field = dict(bob, oauth_access_token="unexpected-fixture-field")
+        missing_field = {key: value for key, value in bob.items() if key != "two_factor_secret"}
+        for reason, rows in (
+            ("missing row", [alice, bob]),
+            ("extra row", [alice, bob, duplicate, unrelated]),
+            ("duplicate ID", [alice, bob, alice]),
+            ("unselected ID", [alice, bob, unrelated]),
+            ("mismatched email", [alice, wrong_email, duplicate]),
+            ("extra field", [alice, extra_field, duplicate]),
+            ("missing field", [alice, missing_field, duplicate]),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(exporter["ExportError"]) as caught:
+                exporter["credential_bytes"](selection, rows)
+            self.assertNotIn("unexpected-fixture-field", str(caught.exception))
+            self.assertNotIn("TOTP-FIXTURE", str(caught.exception))
+            self.assertNotIn("@example.invalid", str(caught.exception).casefold())
+
+    def test_credential_export_rejects_conflicts_and_unsafe_fields_without_leaking(self):
+        exporter, selection = self.credential_selection()
+        for field in ("account_password", "two_factor_secret"):
+            rows = credential_rows()[:3]
+            rows[2][field] = "conflicting-fixture"
+            with self.subTest(conflict=field), self.assertRaises(exporter["ExportError"]) as caught:
+                exporter["credential_bytes"](selection, rows)
+            self.assertNotIn("conflicting-fixture", str(caught.exception))
+            self.assertNotIn("@example.invalid", str(caught.exception).casefold())
+
+        for field in ("account_password", "two_factor_secret"):
+            for value in ("unsafe-fixture\nextra", "unsafe-fixture\r", "unsafe-fixture----extra",
+                          "unsafe-fixture\x00", "unsafe-fixture\x7f", "unsafe-fixture\x85",
+                          "unsafe-fixture\u2028", 123):
+                rows = credential_rows()[:3]
+                rows[1][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(exporter["ExportError"]) as caught:
+                    exporter["credential_bytes"](selection, rows)
+                self.assertNotIn("unsafe-fixture", str(caught.exception))
+                self.assertNotIn("@example.invalid", str(caught.exception).casefold())
+
+        accounts = email_roster()[:1]
+        accounts[0]["email"] = "unsafe----email@example.invalid"
+        exporter, selection = self.credential_selection(accounts=accounts)
+        self.assertEqual(selection.emails, (accounts[0]["email"],))
+        rows = [dict(credential_rows()[0], email=accounts[0]["email"])]
+        with self.assertRaises(exporter["ExportError"]) as caught:
+            exporter["credential_bytes"](selection, rows)
+        self.assertNotIn(accounts[0]["email"], str(caught.exception))
+
+    def test_credential_export_rejects_password_suffix_that_merges_with_delimiter(self):
+        exporter, selection = self.credential_selection(RECOVERED)
+        row = credential_rows()[0]
+        for suffix in ("-", "--", "---"):
+            with self.subTest(suffix=suffix), self.assertRaises(exporter["ExportError"]) as caught:
+                exporter["credential_bytes"](selection, [dict(row, account_password="unsafe-fixture" + suffix)])
+            self.assertNotIn("unsafe-fixture", str(caught.exception))
+
+        row.update(account_password="---fixture-password", two_factor_secret="---fixture-secret---")
+        output = exporter["credential_bytes"](selection, [row])
+        self.assertEqual(output.contents.decode("utf-8").rstrip("\r\n").split("----"),
+                         [row[name] for name in ("email", "account_password", "two_factor_secret")])
+
+    def test_credential_cli_requires_explicit_confirmation_before_reading(self):
+        exporter, _ = self.credential_selection()
+        main = exporter["main"]
+        read = Mock(side_effect=AssertionError("unexpected roster read"))
+        export = Mock(side_effect=AssertionError("unexpected credential read"))
+        output = self.home / "export"
+        for args in (
+            ["--tag", TAGGED, "--format", "credentials"],
+            ["--untagged", "--format", "credentials"],
+            ["--tag", TAGGED, "--format", "credentials", "--confirm-sensitive"],
+            ["--tag", TAGGED, "--confirm-sensitive-export"],
+            ["--format", "credentials", "--confirm-sensitive-export"],
+        ):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), \
+                 patch.object(sys, "argv", ["export", *args, "--output-dir", str(output)]), \
+                 patch.dict(main.__globals__, read_cockpit=read, export_credentials=export):
+                with self.assertRaises(SystemExit) as caught:
+                    main()
+                self.assertEqual(caught.exception.code, 2)
+        read.assert_not_called()
+        export.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_credential_cli_saves_only_to_requested_file_and_reports_missing_counts(self):
+        exporter, selection = self.credential_selection()
+        main = exporter["main"]
+        contents = (b"one@example.invalid----fixture-cli-password----fixture-cli-secret\r\n"
+                    b"two@example.invalid--------\r\n"
+                    b"three@example.invalid----other-fixture-password----\r\n")
+        result = exporter["CredentialExport"](contents=contents, missing_password=1, missing_2fa=2, count=3)
+        read = Mock(return_value=selection.members)
+        export = Mock(return_value=result)
+        output = self.home / "explicit-output"
+        args = ["export", "--tag", TAGGED, "--format", "credentials", "--confirm-sensitive-export",
+                "--output-dir", str(output)]
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr, \
+             patch.object(sys, "argv", args), \
+             patch.dict(main.__globals__, read_cockpit=read, export_credentials=export):
+            self.assertEqual(main(), 0)
+        read.assert_called_once_with()
+        export.assert_called_once_with(selection, TAGGED)
+        saved, = output.iterdir()
+        self.assertEqual(saved.suffix, ".txt")
+        self.assertEqual(saved.read_bytes(), contents)
+        self.assertEqual(list(self.home.rglob("*.txt")), [saved])
+        self.assertEqual(stderr.getvalue(), "")
+        printed = stdout.getvalue()
+        for expected in ("已导出 3 行", "密码空列 1 行", "2FA 空列 2 行", str(saved)):
+            self.assertIn(expected, printed)
+        for private in ("@example.invalid", "fixture-cli-password", "fixture-cli-secret", "other-fixture-password"):
+            self.assertNotIn(private, printed)
+
+    def test_read_credentials_sends_only_selected_identity_projection(self):
+        exporter, selection = self.credential_selection()
+        rows = credential_rows()[:3]
+        reply = subprocess.CompletedProcess([], 0, json.dumps({"rows": rows}), "")
+        with patch.object(subprocess, "run", return_value=reply) as run:
+            self.assertEqual(exporter["read_credentials"](selection), rows)
+        argv, = run.call_args.args
+        self.assertEqual([str(arg) for arg in argv], [os.environ["COCKPIT_REVIEW_BACKEND"],
+                         "export-credentials", "--confirm-sensitive-export"])
+        kwargs = run.call_args.kwargs
+        self.assertIs(kwargs["capture_output"], True)
+        self.assertEqual(kwargs["encoding"], "utf-8")
+        self.assertEqual(kwargs["errors"], "strict")
+        self.assertGreater(kwargs["timeout"], 0)
+        requests = json.loads(kwargs["input"])
+        self.assertEqual(len(requests), 3)
+        accounts = {account["id"]: account for account in email_roster()[:3]}
+        for request in requests:
+            self.assertEqual(set(request), {"id", "email", "tags"})
+            account = accounts.pop(request["id"])
+            self.assertEqual(request["email"], account["email"])
+            self.assertCountEqual(request["tags"], account["tags"])
+
+    def test_read_credentials_redacts_native_failures(self):
+        exporter, selection = self.credential_selection()
+        secret = "native-secret-fixture"
+        failure_results = (subprocess.CompletedProcess([], 9, secret, secret),
+                           subprocess.CompletedProcess([], 0, secret, secret),
+                           subprocess.CompletedProcess([], 0, json.dumps({"error": secret}), ""),
+                           subprocess.CompletedProcess([], 0, json.dumps({"rows": secret}), ""))
+        failures = (OSError(secret), subprocess.TimeoutExpired([secret], 1, output=secret, stderr=secret),
+                    UnicodeDecodeError("utf-8", secret.encode() + b"\xff", len(secret), len(secret) + 1, secret))
+        for response in (*failure_results, *failures):
+            with self.subTest(response=type(response).__name__), patch.object(subprocess, "run", side_effect=[response]) as run:
+                with self.assertRaises(exporter["ExportError"]) as caught:
+                    exporter["read_credentials"](selection)
+                run.assert_called_once()
+                self.assertNotIn(secret, str(caught.exception))
+                self.assertNotIn("@example.invalid", str(caught.exception).casefold())
+
     def test_demo_end_to_end(self):
         target = self.home / "demo.html"
         result = subprocess.run([sys.executable, "-B", "-X", "utf8", ROOT / "cockpit-review-panel.py",
@@ -176,13 +379,17 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("@example.invalid", html)
 
     @contextmanager
-    def loopback(self, accounts=()):
+    def loopback(self, accounts=(), credentials=None):
         roster = self.home / "fixture-roster.json"
         self.save_roster(roster, accounts)
+        fixture = self.home / "fixture-credentials.json"
+        if credentials is not None:
+            fixture.write_text(json.dumps(credentials, ensure_ascii=False), encoding="utf-8")
         self.cli.touch()
         env = dict(os.environ, COCKPIT_REVIEW_ALLOW_WRITE="1")
         command = [sys.executable, "-X", "utf8", "-B", "-c", HTTP_FIXTURE,
-                   ROOT / "cockpit-review-panel.py", roster]
+                   ROOT / "cockpit-review-panel.py", roster, fixture,
+                   self.home / "credential-calls", self.home / "changed-roster.json"]
         with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
             command, env=env, cwd=self.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8"
@@ -194,11 +401,13 @@ class ReviewTests(unittest.TestCase):
                 headers = {"Content-Type": "application/json", "Origin": "http://" + url.netloc,
                            "X-Panel": url.fragment}
 
-                def post(payload, override=None):
+                def post(payload, override=None, *, headers_out=None):
                     conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
                     try:
                         conn.request("POST", "/api", json.dumps(payload), {**headers, **(override or {})})
                         res = conn.getresponse()
+                        if headers_out is not None:
+                            headers_out.update((name.casefold(), value) for name, value in res.getheaders())
                         return res.status, res.getheader("Content-Type"), res.read()
                     finally:
                         conn.close()
@@ -301,6 +510,72 @@ class ReviewTests(unittest.TestCase):
             _, items, _ = self.email_tags(post)
             self.assertNotEqual(items[TAGGED]["key"], stale_key)
             self.assert_email_download(post, items[TAGGED]["key"], ("alice@example.invalid", "changed@example.invalid"))
+
+    def test_credential_download_requires_confirmation_and_consumes_key(self):
+        marker = self.home / "credential-calls"
+        with self.loopback(email_roster(), credential_rows()) as (post, _):
+            load_before = post({"act": "load"})[2]
+            status_before = post({"act": "status"})[2]
+            self.assertFalse(json.loads(load_before)["writesEnabled"])
+            _, items, preview = self.email_tags(post)
+            request = {"act": CREDENTIAL_ACTION, "key": items[TAGGED]["key"]}
+            confirmed = dict(request, confirm=CREDENTIAL_CONFIRMATION)
+            for payload, override in ((request, None), (dict(request, confirm="export-real-emails"), None),
+                                      (confirmed, {"X-Panel": "invalid-session"}),
+                                      (dict(confirmed, key="0" * 64), None)):
+                status, _, response = post(payload, override)
+                self.assertIn(status, (400, 403, 409))
+                self.assertNotIn(b"TOTP-FIXTURE", response)
+            self.assertFalse(marker.exists())
+
+            headers = {}
+            status, mime, body = post(confirmed, headers_out=headers)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(mime, "text/plain; charset=utf-8")
+            self.assertEqual(body, ("alice@example.invalid---- 密码-fixture ----TOTP-FIXTURE\r\n"
+                                    "bob@example.invalid--------\r\n").encode("utf-8"))
+            self.assertTrue(headers["content-disposition"].startswith("attachment;"))
+            self.assertIn("no-store", headers["cache-control"])
+            self.assertEqual(headers["x-cockpit-missing-password"], "1")
+            self.assertEqual(headers["x-cockpit-missing-2fa"], "1")
+
+            for replay in (confirmed, dict(request, act="emailTxt", confirm="export-real-emails")):
+                status, _, response = post(replay)
+                self.assertIn(status, (400, 409))
+                self.assertNotIn(b"TOTP-FIXTURE", response)
+                self.assertNotIn(b"@example.invalid", response)
+            self.assertEqual(marker.read_bytes(), b".")
+            self.assertEqual(post({"act": "load"})[2], load_before)
+            self.assertEqual(post({"act": "status"})[2], status_before)
+            self.assertNotIn(b"TOTP-FIXTURE", preview)
+            self.assertEqual(list(self.home.rglob("*.txt")), [])
+
+    def test_credential_download_rechecks_roster_before_and_after_read(self):
+        marker = self.home / "credential-calls"
+        accounts = email_roster()
+        with self.loopback(accounts, credential_rows()) as (post, roster):
+            _, items, _ = self.email_tags(post)
+            request = {"act": CREDENTIAL_ACTION, "confirm": CREDENTIAL_CONFIRMATION,
+                       "key": items[TAGGED]["key"]}
+            accounts[1]["tags"] = []
+            self.save_roster(roster, accounts)
+            status, _, reply = post(request)
+            self.assertIn(status, (400, 409))
+            self.assertNotIn(b"TOTP-FIXTURE", reply)
+            self.assertFalse(marker.exists())
+
+            self.save_roster(roster, email_roster())
+            _, items, _ = self.email_tags(post)
+            request["key"] = items[TAGGED]["key"]
+            self.save_roster(self.home / "changed-roster.json", accounts)
+            status, _, reply = post(request)
+            self.assertIn(status, (400, 409))
+            self.assertNotIn(b"TOTP-FIXTURE", reply)
+            self.assertNotIn(b"@example.invalid", reply)
+            self.assertEqual(marker.read_bytes(), b".")
+            self.save_roster(roster, email_roster())
+            self.assertIn(post(request)[0], (400, 409))
+            self.assertEqual(marker.read_bytes(), b".")
 
 
 if __name__ == "__main__":

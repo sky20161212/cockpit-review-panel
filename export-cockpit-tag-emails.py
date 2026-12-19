@@ -23,7 +23,9 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent
-CLI = runpy.run_path(str(ROOT / "cockpit_review_panel" / "runtime.py"))["CLI"]
+RUNTIME = runpy.run_path(str(ROOT / "cockpit_review_panel" / "runtime.py"))
+CLI = RUNTIME["CLI"]
+BACKEND = RUNTIME["BACKEND"]
 TIMEOUT = 15
 UNTAGGED = "（无标签账号）"
 CLEANUP_TAGS = ("需要重新授权", "需要重新导入")
@@ -55,6 +57,14 @@ class Selection:
     @property
     def signature(self):
         return tuple((a.identifier, a.email, a.exclusion) for a in self.members)
+
+
+@dataclass(frozen=True, repr=False)
+class CredentialExport:
+    contents: bytes
+    missing_password: int
+    missing_2fa: int
+    count: int
 
 
 def valid_email(value):
@@ -180,9 +190,83 @@ def email_bytes(selection):
     return ("\r\n".join(selection.emails) + "\r\n").encode("utf-8")
 
 
+def read_credentials(selection):
+    """Explicit export only: selected account fields travel over anonymous pipes."""
+    members = [a for a in selection.members if a.email is not None and not a.exclusion]
+    if not members or len(members) > 10000:
+        raise ExportError("请选择 1 至 10000 个有效邮箱账号。")
+    if not BACKEND.is_file():
+        raise ExportError("未找到账号资料适配器，请使用新版单 EXE 或重新构建 native。")
+    request = [dict(id=a.identifier, email=a.email, tags=sorted(a.tags)) for a in members]
+    try:
+        response = subprocess.run(
+            [str(BACKEND), "export-credentials", "--confirm-sensitive-export"],
+            input=json.dumps(request, ensure_ascii=True), capture_output=True,
+            encoding="utf-8", errors="strict", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if response.returncode:
+            raise ExportError("未能读取所选账号资料，请刷新标签并检查 Cockpit 账号记录或适配器版本。")
+        result = json.loads(response.stdout)
+        if not isinstance(result, dict) or set(result) != {"rows"} or not isinstance(result["rows"], list):
+            raise ExportError("账号资料返回格式异常，已停止导出。")
+        return result["rows"]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ExportError("账号资料读取未完成，已停止导出。请检查 Cockpit 和适配器版本后重试。") from None
+
+
+def credential_bytes(selection, rows):
+    """Validate the complete batch before rendering. Never repair or guess a secret."""
+    wanted = {a.identifier: a for a in selection.members if a.email is not None and not a.exclusion}
+    if not wanted or not isinstance(rows, list) or len(rows) != len(wanted):
+        raise ExportError("账号资料数量不匹配，请刷新标签后重试。")
+    seen, unique = set(), {}
+    spellings = {email.casefold(): email for email in selection.emails}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "email", "account_password", "two_factor_secret"}:
+            raise ExportError("账号资料返回字段异常，已停止导出。")
+        identifier, email = row["id"], row["email"]
+        if (not isinstance(identifier, str) or identifier not in wanted or identifier in seen
+                or not isinstance(email, str) or email.casefold() != wanted[identifier].email.casefold()):
+            raise ExportError("账号资料与所选邮箱不匹配，请刷新标签后重试。")
+        seen.add(identifier)
+        fields = [spellings[email.casefold()], row["account_password"], row["two_factor_secret"]]
+        fields = ["" if field is None else field for field in fields]
+        if any(not isinstance(field, str) for field in fields):
+            raise ExportError("账号资料字段类型异常，已停止导出。")
+        if any("----" in field or any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in field)
+               for field in fields):
+            raise ExportError("资料含换行、控制字符或四个连续连字符，无法无歧义导出；请先在 Cockpit 核对。")
+        if fields[1].endswith("-"):
+            raise ExportError("密码末尾的连字符会与分隔符合并，无法无歧义导出；请使用 Cockpit 原生导出格式。")
+        key = email.casefold()
+        if key in unique and unique[key][1:] != fields[1:]:
+            raise ExportError("同一邮箱的密码或 2FA 资料不一致，已停止导出；请先在 Cockpit 核对重复账号。")
+        unique.setdefault(key, fields)
+    ordered = [unique[key] for key in sorted(unique)]
+    try:
+        contents = ("\r\n".join("----".join(row) for row in ordered) + "\r\n").encode("utf-8")
+    except UnicodeError:
+        raise ExportError("账号资料含无效文本，已停止导出。") from None
+    return CredentialExport(contents, sum(not row[1] for row in ordered),
+                            sum(not row[2] for row in ordered), len(ordered))
+
+
+def export_credentials(selection, tag):
+    result = credential_bytes(selection, read_credentials(selection))
+    current = select(read_cockpit(), tag)
+    if EmailSession.fingerprint(current) != EmailSession.fingerprint(selection):
+        raise ExportError("读取期间标签成员或邮箱已变化，请刷新后重新核对。")
+    return result
+
+
 def write_emails(output_dir, tag, selection):
-    contents = email_bytes(selection)
-    stem = f"Cockpit_Codex_{safe_stem(tag)}_{datetime.now():%Y%m%d_%H%M%S}"
+    return write_txt(output_dir, tag, email_bytes(selection))
+
+
+def write_txt(output_dir, tag, contents, credentials=False):
+    kind = "Accounts_" if credentials else ""
+    stem = f"Cockpit_Codex_{kind}{safe_stem(tag)}_{datetime.now():%Y%m%d_%H%M%S}"
     try:
         output_dir = output_dir.expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -350,6 +434,9 @@ def main():
     action.add_argument("--untagged", action="store_true", help="导出无标签账号")
     action.add_argument("--self-test", action="store_true", help="运行离线自测")
     parser.add_argument("--output-dir", type=Path, help="设置保存目录，默认桌面上的 Cockpit标签导出")
+    parser.add_argument("--format", choices=("emails", "credentials"), default="emails",
+                        help="默认仅邮箱；credentials 为邮箱----密码----2FA密钥")
+    parser.add_argument("--confirm-sensitive-export", action="store_true", help="确认将登录凭据保存到明文 TXT")
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
@@ -359,6 +446,10 @@ def main():
         return 0
     if args.tag is not None and not args.tag.strip():
         parser.error("--tag 需要非空标签名。导出无标签账号请用 --untagged。")
+    if args.format == "credentials" or args.confirm_sensitive_export:
+        if not (args.format == "credentials" and args.confirm_sensitive_export
+                and (args.tag is not None or args.untagged)):
+            parser.error("三列资料导出需同时指定 --tag 或 --untagged、--format credentials 和 --confirm-sensitive-export。")
     try:
         if args.list_tags:
             accounts = read_cockpit()
@@ -368,7 +459,12 @@ def main():
         elif args.tag is not None or args.untagged:
             picked = select(read_cockpit(), args.tag)
             folder = args.output_dir if args.output_dir is not None else default_output_dir()
-            saved = write_emails(folder, args.tag, picked)
+            if args.format == "credentials":
+                result = export_credentials(picked, args.tag)
+                saved = write_txt(folder, args.tag, result.contents, credentials=True)
+                print(f"已导出 {result.count} 行；密码空列 {result.missing_password} 行；2FA 空列 {result.missing_2fa} 行。")
+            else:
+                saved = write_emails(folder, args.tag, picked)
             print(description(picked))
             print(saved)
         else:
