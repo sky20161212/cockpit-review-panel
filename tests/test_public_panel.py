@@ -274,6 +274,15 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(output.contents.decode("utf-8").rstrip("\r\n").split("----"),
                          [row[name] for name in ("email", "account_password", "two_factor_secret")])
 
+    def test_credential_export_rejects_idn_email_suffix_that_merges_with_delimiter(self):
+        accounts = email_roster()[:1]
+        accounts[0]["email"] = "fixture@domain.例-"
+        exporter, selection = self.credential_selection(accounts=accounts)
+        self.assertEqual(selection.emails, (accounts[0]["email"],))
+        row = dict(credential_rows()[0], email=accounts[0]["email"])
+        with self.assertRaises(exporter["ExportError"]):
+            exporter["credential_bytes"](selection, [row])
+
     def test_credential_cli_requires_explicit_confirmation_before_reading(self):
         exporter, _ = self.credential_selection()
         main = exporter["main"]
@@ -321,7 +330,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(list(self.home.rglob("*.txt")), [saved])
         self.assertEqual(stderr.getvalue(), "")
         printed = stdout.getvalue()
-        for expected in ("已导出 3 行", "密码空列 1 行", "2FA 空列 2 行", str(saved)):
+        for expected in ("已导出 3 行", "密码空列 1 行", "2FA 空列 2 行", str(saved.resolve())):
             self.assertIn(expected, printed)
         for private in ("@example.invalid", "fixture-cli-password", "fixture-cli-secret", "other-fixture-password"):
             self.assertNotIn(private, printed)

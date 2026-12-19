@@ -89,7 +89,7 @@ const tagEmailDialog = (() => {
       <option value="emails">仅邮箱</option>
       <option value="credentials">邮箱----密码----2FA密钥</option>
      </select>
-     <p id="emailFormatHint" hidden>缺失字段留空。同一邮箱的资料冲突、字段含换行或 <code>----</code>、密码以 <code>-</code> 结尾时会停止导出，避免错位。预览仅显示数量，密码和 2FA 密钥仅写入下载文件。</p>
+     <p id="emailFormatHint" hidden>缺失字段留空。同一邮箱的资料冲突、字段含换行或 <code>----</code>、邮箱或密码以 <code>-</code> 结尾时会停止导出，避免错位。预览仅显示数量，密码和 2FA 密钥仅写入下载文件。</p>
      <label class="radioRow identity"><input type="checkbox" id="emailConsent" disabled><span id="emailConsentText">我确认下载含完整邮箱的 TXT 文件（UTF-8）</span></label>
     </div>
     <section id="emailCleanupSection" hidden>

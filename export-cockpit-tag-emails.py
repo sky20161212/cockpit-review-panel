@@ -237,8 +237,8 @@ def credential_bytes(selection, rows):
         if any("----" in field or any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in field)
                for field in fields):
             raise ExportError("资料含换行、控制字符或四个连续连字符，无法无歧义导出；请先在 Cockpit 核对。")
-        if fields[1].endswith("-"):
-            raise ExportError("密码末尾的连字符会与分隔符合并，无法无歧义导出；请使用 Cockpit 原生导出格式。")
+        if any(field.endswith("-") for field in fields[:2]):
+            raise ExportError("邮箱或密码末尾的连字符会与分隔符合并，无法无歧义导出；请使用 Cockpit 原生导出格式。")
         key = email.casefold()
         if key in unique and unique[key][1:] != fields[1:]:
             raise ExportError("同一邮箱的密码或 2FA 资料不一致，已停止导出；请先在 Cockpit 核对重复账号。")

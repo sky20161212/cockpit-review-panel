@@ -293,6 +293,7 @@ fn credential_projection(r: &CredentialRequest, v: &Value) -> R<Value> {
         matches!(v.get("auth_mode"), None | Some(Value::String(_)))
             && v.get("auth_mode").is_none_or(|m| m == "oauth")
             && v["api_key"].is_null()
+            && v["openai_api_key"].is_null()
             && !v["plan_type"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("API_KEY")),
@@ -686,6 +687,7 @@ fn credential_tests() -> R<()> {
         ("email", json!("other@example.invalid")),
         ("tags", json!([])),
         ("auth_mode", json!("apikey")),
+        ("openai_api_key", json!("SYNTHETIC-KEY")),
         ("account_password", json!(123)),
         ("two_factor_secret", json!({})),
         ("password", json!("conflict")),
