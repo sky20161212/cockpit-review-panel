@@ -29,6 +29,18 @@ EXPECTED_CREDENTIALS = (
 PRIVATE_FIXTURE_FIELDS = (b"@example.invalid", b"fixture-id", b"synthetic-password-", FIXTURE_TWO_FACTOR.encode("ascii"))
 
 
+def stop_test_process(process):
+    """Stop only an owned test process, allowing it to exit during taskkill."""
+    if process.poll() is None:
+        result = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+        # The launcher can finish between poll() and taskkill. A nonzero kill
+        # result is harmless only when the owned process has actually exited.
+        if result.returncode and process.poll() is None:
+            raise RuntimeError("The owned smoke-test process could not be stopped")
+    process.wait(timeout=20)
+
+
 def check_email_api(connection, headers, fixture=None, invocations=None, roster=None):
     def post(**request):
         connection.request("POST", "/api", json.dumps(request), headers)
@@ -258,7 +270,7 @@ def check_email_browser(url, output):
         page.locator("[data-act='runtimeStatus']").first.click()
         page.wait_for_function("() => document.getElementById('runtimeRefresh') && !document.getElementById('runtimeRefresh').disabled")
         health = page.locator("#runtimeStatus").inner_text()
-        if "0.5.0" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
+        if "0.5.1" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
             raise AssertionError("The runtime status panel did not display verified readiness")
         page.screenshot(path=output / "runtime-status.png")
         browser.close()
@@ -293,7 +305,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
             raise ValueError("Expected loopback browser launch")
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
         try:
-            connection.request("GET", "/")
+            connection.request("GET", url.path + ("?" + url.query if url.query else ""))
             page = connection.getresponse()
             if page.status != 200 or b"<html" not in page.read().lower():
                 raise ValueError("Missing live panel HTML")
@@ -305,7 +317,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                 raise ValueError("Live panel did not honor the explicit write permission")
             if state.get("openTagEmails") is not tag_emails:
                 raise ValueError("Unexpected email dialog startup mode")
-            if state.get("appVersion") != "0.5.0":
+            if state.get("appVersion") != "0.5.1":
                 raise ValueError("Missing release version")
             # A second launcher must exit after reopening the existing same-mode
             # server. It must not create another interpreter or change consent.
@@ -319,10 +331,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                 if (reused.netloc, reused.fragment) != (url.netloc, url.fragment):
                     raise ValueError("Repeated launch created a separate session")
             finally:
-                if duplicate.poll() is None:
-                    subprocess.run(["taskkill", "/PID", str(duplicate.pid), "/T", "/F"],
-                                   check=True, stdout=subprocess.DEVNULL, timeout=20)
-                    duplicate.wait(timeout=20)
+                stop_test_process(duplicate)
             connection.request("POST", "/api", '{"act":"enableWrite"}', headers)
             no_confirmation = connection.getresponse()
             no_confirmation.read()
@@ -367,7 +376,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                     connection.request("POST", "/api", '{"act":"runtimeStatus"}', headers)
                     response = connection.getresponse()
                     health = json.loads(response.read())
-                    if response.status != 200 or health != dict(appVersion="0.5.0", cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.0")):
+                    if response.status != 200 or health != dict(appVersion="0.5.1", cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.1")):
                         raise ValueError("The actual bundled adapter or doctor failed readiness")
                 check_email_api(connection, headers, fixture, invocations, profile / "synthetic.json")
                 if ui_output is not None:
@@ -379,10 +388,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
             connection.close()
     finally:
         # Stop only this smoke test's dedicated GUI process and its embedded interpreter.
-        if process.poll() is None:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], check=True,
-                           stdout=subprocess.DEVNULL, timeout=20)
-        process.wait(timeout=20)
+        stop_test_process(process)
     if {str(p.relative_to(vault)): p.read_bytes() for p in vault.rglob("*") if p.is_file()} != original_vault:
         raise ValueError("The read-only export changed the synthetic account store")
 

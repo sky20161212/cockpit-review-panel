@@ -527,6 +527,7 @@ class ReviewTests(unittest.TestCase):
                     finally:
                         conn.close()
 
+                post.url = url
                 yield post, roster
             finally:
                 proc.terminate()
@@ -548,6 +549,17 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("只读", json.loads(reply)["error"])
             self.assertEqual(post({"act": "enableWrite"})[0], 400)
+
+    def test_loopback_export_deep_link_serves_the_panel(self):
+        with self.loopback() as (post, _):
+            connection = http.client.HTTPConnection(post.url.hostname, post.url.port, timeout=5)
+            try:
+                connection.request("GET", "/?open=tag-emails")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"requestedTagEmails", response.read())
+            finally:
+                connection.close()
 
     def test_pending_recovery_http_nonce_is_confirmed_rotated_and_single_use(self):
         with self.loopback(pending=True) as (post, _):

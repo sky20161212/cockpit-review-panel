@@ -1453,7 +1453,7 @@ def serve(auto_open, open_tag_emails=False):
         def do_GET(self):
             if self.headers.get("Host") != host:
                 return self.send(403, {})
-            if self.path == "/":
+            if self.path in ("/", "/?open=tag-emails"):
                 return self.send(200, html_page(), "text/html; charset=utf-8")
             return self.send(404, {})
 
