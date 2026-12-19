@@ -25,7 +25,8 @@ jobs:
           python-version: '3.13'
           architecture: x64
       - name: Install verified Windows dependencies
-        run: python -m pip --isolated install --only-binary=:all: --no-deps --require-hashes -r scripts/windows-test-requirements.txt
+        run: |
+          python -m pip --isolated install --only-binary=:all: --no-deps --require-hashes -r scripts/windows-test-requirements.txt
       - name: Check Python sources
         run: python -m compileall -q -x '[/\\]\.git[/\\]' .
       - name: Check dashboard and charts
