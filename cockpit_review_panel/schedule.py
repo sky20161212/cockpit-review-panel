@@ -370,30 +370,36 @@ def _configure_task(service, folder, ctx, spec, saved, hours, notify, sync=False
         return
     if not Path(spec.path).is_file() or not (Path(spec.root) / "cockpit-review-panel.py").is_file():
         raise problem("缺少本机 pythonw.exe 或面板脚本。")
-    if not token:
-        token = secrets.token_hex(16)
-        _save_settings(ctx, token, 0, False)
     if task is not None and _matches(task, hours):
         _save_settings(ctx, token, hours, notify, sync)
         return
+    # The settings file is shared across versions. Commit a fresh token only
+    # after registration so the old task remains authorized until the handover.
+    new_token = secrets.token_hex(16)
+    previous = None
     try:
-        definition = _definition(service, spec, token, hours)
         previous = task.Definition if task is not None else None
+        definition = _definition(service, spec, new_token, hours)
         if previous is not None:
             _remove_owned(folder, spec, token)
+        _create(folder, spec, definition)
+        current = _get_task(folder, spec)
+        if current is None or not _owned(current, spec, new_token) or not _matches(current, hours):
+            raise ValueError(CHANGE_ERROR)
+        _save_settings(ctx, new_token, hours, notify, sync)
+    except Exception as error:
         try:
-            _create(folder, spec, definition)
             current = _get_task(folder, spec)
-            if current is None or not _owned(current, spec, token) or not _matches(current, hours):
-                raise ValueError(CHANGE_ERROR)
-        except Exception:
-            # Registration is always create-only, including an attempted restoration.
-            if previous is not None and _get_task(folder, spec) is None:
+            if current is not None and _owned(current, spec, new_token):
+                _remove_owned(folder, spec, new_token)
+                current = _get_task(folder, spec)
+            if previous is not None and current is None:
                 _create(folder, spec, previous)
+        except Exception:
+            raise problem(CHANGE_ERROR) from None
+        if isinstance(error, problem):
             raise
-    except Exception:
         raise problem(CHANGE_ERROR) from None
-    _save_settings(ctx, token, hours, notify, sync)
 
 
 def _counts(panel):

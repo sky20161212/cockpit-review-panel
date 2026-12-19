@@ -1149,6 +1149,8 @@ def html_page(data=None):
     js = (
         (ASSETS / "app.js").read_text(encoding="utf-8")
         + "\n"
+        + (ASSETS / "tag_emails.js").read_text(encoding="utf-8")
+        + "\n"
         + (ASSETS / "v2.js").read_text(encoding="utf-8")
     )
     css = (
@@ -1172,8 +1174,44 @@ def offline_file(path):
     path.write_text(html_page(packet(offline=True)), encoding="utf-8")
 
 
-def serve(auto_open):
+def email_action(exporter, session, args):
+    """Only counts and tag names leave the preview. TXT bytes never enter history or the job state."""
+    act = args["act"]
+    required = {
+        "emailTags": "list-local-tags",
+        "emailTxt": "export-real-emails",
+        "emailCleanup": "clean-recovered-tag",
+    }
+    if act == "emailCleanup":
+        require_write()
+    need(args.get("confirm") == required[act], "请先确认本次操作。")
+    with exclusive():
+        try:
+            if act == "emailTags":
+                return session.list_items(exporter["read_cockpit"]())
+            tag, picked = session.resolve(args.get("key"))
+            if act == "emailTxt":
+                return exporter["email_bytes"](picked)
+        except exporter["ExportError"] as exc:
+            raise Problem(str(exc)) from None
+        need(act == "emailCleanup" and tag in exporter["CLEANUP_TAGS"]
+             and picked.members and not picked.api_key_count, "此标签不支持单独清理。")
+        # A change invalidates all the other previews, including overlapping groups.
+        session.previews.clear()
+        expected = {a.identifier: a.tags for a in picked.members}
+        try:
+            stats, _ = loadmod("clear-cockpit-reauth-tags")["execute_panel"](
+                CLI, PRIV, tag=tag, expected=expected
+            )
+        except Exception:
+            raise Problem("核验未完成，请先刷新并核对标签，不要重复提交。") from None
+        return stats
+
+
+def serve(auto_open, open_tag_emails=False):
     secret = secrets.token_urlsafe(32)
+    exporter = loadmod("export-cockpit-tag-emails")
+    email_session = exporter["EmailSession"]()
     last = [time.monotonic()]
     session_files = set()
     state = {"busy": False, "step": "", "error": "", "result": "", "filename": ""}
@@ -1273,7 +1311,8 @@ def serve(auto_open):
                 "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             )
             if attachment:
-                self.send_header("Content-Disposition", 'attachment; filename="Cockpit-Review.xlsx"')
+                filename = "Cockpit-Emails.txt" if mime.startswith("text/plain") else "Cockpit-Review.xlsx"
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -1304,9 +1343,14 @@ def serve(auto_open):
                 if act != "recoveryProbe":
                     last[0] = time.monotonic()
                 if act == "load":
-                    return self.send(
-                        200, packet(args.get("id"), local=args.get("identities") == "local-view")
-                    )
+                    payload = packet(args.get("id"), local=args.get("identities") == "local-view")
+                    payload["openTagEmails"] = open_tag_emails
+                    return self.send(200, payload)
+                if act in ("emailTags", "emailTxt", "emailCleanup"):
+                    result = email_action(exporter, email_session, args)
+                    if act == "emailTxt":
+                        return self.send(200, result, "text/plain; charset=utf-8", True)
+                    return self.send(200, result)
                 if act == "scheduleStatus":
                     return self.send(200, safe_status())
                 if act == "recoveryProbe":
@@ -1437,12 +1481,16 @@ def main():
         "--baseline", type=Path, help="首次 review 可导入同一工具的历史 after、report 和 post-meta 快照目录"
     )
     p.add_argument("--allow-write", action="store_true", help="显式允许本次进程的标签和授权写入")
+    p.add_argument("--tag-emails", action="store_true", help="打开按标签导出邮箱窗口，不自动读取名册")
     args = p.parse_args()
+    if args.tag_emails and args.action != "serve":
+        p.error("--tag-emails 仅适用于 serve")
     set_write_permission(args.allow_write and args.action in ("serve", "review-sync"))
     if args.action == "self-test":
         tool("plan-cockpit-member-labels", "--self-test")
         tool("cockpit-quota-guard", "self-test")
         tool("clear-cockpit-reauth-tags", "--self-test")
+        tool("export-cockpit-tag-emails", "--self-test")
         if BACKEND.is_file():
             call([BACKEND, "selftest"])
         with tempfile.TemporaryDirectory(prefix="cockpit-selftest-") as folder:
@@ -1477,7 +1525,7 @@ def main():
     if args.action == "serve":
         if WRITES_ENABLED:
             require_write()
-        serve(not args.no_open)
+        serve(not args.no_open, args.tag_emails)
         return
     if args.action == "install":
         install()

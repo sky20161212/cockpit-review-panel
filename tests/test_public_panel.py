@@ -1,6 +1,7 @@
 """Offline regression suite. Use --root to test a separate checkout on Windows."""
 import argparse
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import http.client
 import json
 import os
@@ -14,6 +15,53 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+TAGGED = "研究批次"
+UNTAGGED = "（无标签账号）"
+RECOVERED = "需要重新授权"
+
+HTTP_FIXTURE = """
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+import socket
+import subprocess
+import sys
+from unittest.mock import patch
+
+panel, roster = sys.argv[1:]
+
+def unexpected(*args, **kwargs):
+    print("Unexpected external operation in offline HTTP test", file=sys.stderr, flush=True)
+    raise AssertionError("Unexpected external operation")
+
+def run_cli(argv, **kwargs):
+    expected = [os.environ["COCKPIT_CLI"], "account", "list", "codex", "--json"]
+    if [str(arg) for arg in argv] != expected:
+        unexpected()
+    return subprocess.CompletedProcess(argv, 0, Path(roster).read_text(encoding="utf-8"), "")
+
+sys.argv = [panel, "serve", "--no-open"]
+with (
+    patch("subprocess.run", side_effect=run_cli),
+    patch("subprocess.Popen", side_effect=unexpected),
+    patch.object(socket.socket, "connect", unexpected),
+):
+    run_path(panel, run_name="__main__")
+"""
+
+
+def email_roster():
+    entries = [
+        ("alice@example.invalid", "Plus", [TAGGED, RECOVERED]),
+        ("bob@example.invalid", "Team", [TAGGED]),
+        ("ALICE@Example.invalid", "Plus", [TAGGED]),
+        ("key-fixture@example.invalid", "API_KEY", [TAGGED]),
+        ("malformed-fixture", "Plus", [TAGGED]),
+        ("untagged@示例.invalid", "Plus", []),
+    ]
+    return [dict(id=f"fixture-account-{index}", email=email, plan=plan, tags=tags)
+            for index, (email, plan, tags) in enumerate(entries)]
 
 
 class ReviewTests(unittest.TestCase):
@@ -21,7 +69,16 @@ class ReviewTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        guard = patch.dict(os.environ, {"COCKPIT_REVIEW_HOME": str(self.home)})
+        self.cli = self.home / "cockpit-cli.exe"
+        guard = patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.home / "Local"),
+            "APPDATA": str(self.home / "Roaming"),
+            "COCKPIT_REVIEW_HOME": str(self.home),
+            "COCKPIT_CLI": str(self.cli),
+            "COCKPIT_REVIEW_BACKEND": str(self.home / "adapter.exe"),
+        })
         guard.start()
         self.addCleanup(guard.stop)
         self.ctx = run_path(str(ROOT / "cockpit-review-panel.py"))["collect"].__globals__
@@ -118,35 +175,132 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(packet["data"]["canApply"])
         self.assertNotIn("@example.invalid", html)
 
-    def test_loopback_permissions(self):
-        # Start a blank profile with an intentionally set inherited variable.
+    @contextmanager
+    def loopback(self, accounts=()):
+        roster = self.home / "fixture-roster.json"
+        self.save_roster(roster, accounts)
+        self.cli.touch()
         env = dict(os.environ, COCKPIT_REVIEW_ALLOW_WRITE="1")
-        proc = subprocess.Popen([sys.executable, "-X", "utf8", "-B", ROOT / "cockpit-review-panel.py",
-                                 "serve", "--no-open"], env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, encoding="utf-8")
-        try:
-            url = urlsplit(proc.stdout.readline().strip())
-            self.assertEqual(url.hostname, "127.0.0.1")
-            headers = {"Content-Type": "application/json", "Origin": "http://" + url.netloc,
-                       "X-Panel": url.fragment}
-            def post(payload, override=None):
-                conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
-                try:
-                    conn.request("POST", "/api", json.dumps(payload), {**headers, **(override or {})})
-                    res = conn.getresponse()
-                    return res.status, json.loads(res.read())
-                finally:
-                    conn.close()
+        command = [sys.executable, "-X", "utf8", "-B", "-c", HTTP_FIXTURE,
+                   ROOT / "cockpit-review-panel.py", roster]
+        with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
+            command, env=env, cwd=self.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8"
+        ) as proc:
+            ready = reader.submit(proc.stdout.readline)
+            try:
+                url = urlsplit(ready.result(timeout=10).strip())
+                self.assertEqual(url.hostname, "127.0.0.1")
+                headers = {"Content-Type": "application/json", "Origin": "http://" + url.netloc,
+                           "X-Panel": url.fragment}
+
+                def post(payload, override=None):
+                    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+                    try:
+                        conn.request("POST", "/api", json.dumps(payload), {**headers, **(override or {})})
+                        res = conn.getresponse()
+                        return res.status, res.getheader("Content-Type"), res.read()
+                    finally:
+                        conn.close()
+
+                yield post, roster
+            finally:
+                proc.terminate()
+                ready.result(timeout=10)
+                _, errors = proc.communicate(timeout=10)
+                self.assertEqual(errors, "")
+
+    @staticmethod
+    def save_roster(path, accounts):
+        path.write_text(json.dumps({"accounts": accounts}, ensure_ascii=False), encoding="utf-8")
+
+    def test_loopback_permissions(self):
+        with self.loopback() as (post, _):
             for override in ({"X-Panel": "wrong"}, {"Origin": "https://example.invalid"}, {"Host": "example.invalid"}):
                 self.assertEqual(post({"act": "load"}, override)[0], 403)
-            self.assertFalse(post({"act": "load"})[1]["writesEnabled"])
+            self.assertFalse(json.loads(post({"act": "load"})[2])["writesEnabled"])
             for act in ("apply", "rollback", "reviewSync", "schedule"):
-                status, reply = post({"act": act, "syncLabels": True, "confirm": "sync-all-reviewed-labels"})
+                status, _, reply = post({"act": act, "syncLabels": True, "confirm": "sync-all-reviewed-labels"})
                 self.assertEqual(status, 400)
-                self.assertIn("只读", reply["error"])
-        finally:
-            proc.terminate()
-            proc.communicate(timeout=10)
+                self.assertIn("只读", json.loads(reply)["error"])
+
+    def email_tags(self, post):
+        status, _, body = post({"act": "emailTags", "confirm": "list-local-tags"})
+        self.assertEqual(status, 200, body)
+        reply = json.loads(body)
+        return reply["total"], {item["label"]: item for item in reply["items"]}, body
+
+    def assert_email_download(self, post, key, emails):
+        status, mime, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(mime, "text/plain; charset=utf-8")
+        text = body.decode("utf-8")
+        self.assertTrue(text.endswith("\r\n"))
+        self.assertCountEqual(text[:-2].split("\r\n"), emails)
+
+    def test_email_tags_are_anonymous_without_review(self):
+        accounts = email_roster()
+        with self.loopback(accounts) as (post, _):
+            packet = json.loads(post({"act": "load"})[2])
+            self.assertIsNone(packet["data"])
+            self.assertEqual(packet["history"], [])
+            total, items, body = self.email_tags(post)
+        self.assertEqual(total, len(accounts))
+        self.assertEqual(set(items), {TAGGED, UNTAGGED, RECOVERED})
+        self.assertEqual(len({item["key"] for item in items.values()}), len(items))
+        fields = ("members", "emails", "apiKeys", "invalid", "duplicates")
+        expected = {TAGGED: (5, 2, 1, 1, 1), UNTAGGED: (1, 1, 0, 0, 0), RECOVERED: (1, 1, 0, 0, 0)}
+        for label, item in items.items():
+            with self.subTest(label=label):
+                self.assertEqual(set(item), {"label", "key", "cleanup", *fields})
+                self.assertRegex(item["key"], r"\A[0-9a-f]{64}\Z")
+                self.assertIs(item["cleanup"], label == RECOVERED)
+                self.assertEqual(tuple(item[name] for name in fields), expected[label])
+        public = json.dumps(json.loads(body), ensure_ascii=False).casefold()
+        for account in accounts:
+            self.assertNotIn(account["email"].casefold(), public)
+            self.assertNotIn(account["id"], public)
+
+    def test_email_actions_require_confirmation_valid_key_and_write_permission(self):
+        with self.loopback(email_roster()) as (post, _):
+            self.assertEqual(post({"act": "emailTags"})[0], 400)
+            _, items, _ = self.email_tags(post)
+            key = items[TAGGED]["key"]
+            self.assertEqual(post({"act": "emailTxt", "key": key})[0], 400)
+            for invalid in ("../wrong.txt", "g" * 64, "0" * 63, "0" * 64):
+                with self.subTest(key=invalid):
+                    status, _, _ = post({"act": "emailTxt", "key": invalid, "confirm": "export-real-emails"})
+                    self.assertIn(status, (400, 409))
+            cleanup_key = items[RECOVERED]["key"]
+            status, _, body = post({"act": "emailCleanup", "key": cleanup_key, "confirm": "clean-recovered-tag"})
+            self.assertEqual(status, 400)
+            self.assertIn("只读", json.loads(body)["error"])
+
+    def test_email_download_filters_and_supports_untagged_accounts(self):
+        with self.loopback(email_roster()) as (post, _):
+            _, items, _ = self.email_tags(post)
+            key = items[TAGGED]["key"]
+            self.assert_email_download(post, key, ("alice@example.invalid", "bob@example.invalid"))
+            status, _, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"})
+            self.assertIn(status, (400, 409))
+            self.assertNotIn(b"@example.invalid", body)
+            _, items, _ = self.email_tags(post)
+            self.assert_email_download(post, items[UNTAGGED]["key"], ("untagged@示例.invalid",))
+            self.assertEqual(list(self.home.rglob("*.txt")), [])
+
+    def test_email_download_rejects_stale_roster(self):
+        accounts = email_roster()
+        with self.loopback(accounts) as (post, roster):
+            _, items, _ = self.email_tags(post)
+            stale_key = items[TAGGED]["key"]
+            accounts[1]["email"] = "changed@example.invalid"
+            self.save_roster(roster, accounts)
+            status, _, body = post({"act": "emailTxt", "key": stale_key, "confirm": "export-real-emails"})
+            self.assertIn(status, (400, 409))
+            self.assertNotIn(b"@example.invalid", body)
+            _, items, _ = self.email_tags(post)
+            self.assertNotEqual(items[TAGGED]["key"], stale_key)
+            self.assert_email_download(post, items[TAGGED]["key"], ("alice@example.invalid", "changed@example.invalid"))
 
 
 if __name__ == "__main__":

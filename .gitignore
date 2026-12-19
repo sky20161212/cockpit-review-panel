@@ -15,6 +15,10 @@ dist/
 *.sqlite*
 *.db
 *.xlsx
+Cockpit_Codex_*.txt
+Cockpit-Emails*.txt
+cockpit-emails*.txt
+Cockpit标签导出/
 *.csv
 *.tmp
 *.env

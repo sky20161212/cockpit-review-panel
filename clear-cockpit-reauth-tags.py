@@ -351,7 +351,9 @@ def execute(args):
 class PanelEvidence:
     """自动评估只持久保存加密的失效代数和未完成写入。原生计划仅在临时目录使用。"""
 
-    def __init__(self, root, privacy):
+    def __init__(self, root, privacy, tag=TAGS[0]):
+        require(tag in TAGS, "不支持的授权标签。")
+        self.pending_key = "pending" if tag == TAGS[0] else "pending_reimport"
         self.root, self.privacy = root, privacy
         self.path = root / "panel-state.bin"
         self.cleared = []
@@ -363,9 +365,11 @@ class PanelEvidence:
             require(
                 isinstance(self.data.get("failed"), dict)
                 and isinstance(self.data.get("pending"), list)
+                and isinstance(self.data.get("pending_reimport", []), list)
                 and all(type(g) is int and g >= 0 for g in self.data["failed"].values()),
                 "授权检测记录格式异常。",
             )
+        self.data.setdefault(self.pending_key, [])
 
     def save(self):
         temporary = self.path.with_suffix("." + uuid.uuid4().hex + ".tmp")
@@ -388,24 +392,25 @@ class PanelEvidence:
         self.save()
 
     def intent(self, plan):
-        self.data["pending"].extend(r["accountId"] for r in plan["rows"])
+        self.data[self.pending_key].extend(r["accountId"] for r in plan["rows"])
         self.save()
 
     def verified(self, plan):
         self.cleared = [r["accountId"] for r in plan["rows"]]
-        self.data["pending"] = [i for i in self.data["pending"] if i not in self.cleared]
+        self.data[self.pending_key] = [i for i in self.data[self.pending_key] if i not in self.cleared]
         self.save()
 
 
-def execute_panel(cli, privacy, log_dir=LOGS):
+def execute_panel(cli, privacy, log_dir=LOGS, *, tag=TAGS[0], expected=None):
     """仅从已确认同步的入口调用。只返回计数和本轮已回读的内部匹配列表。"""
     with operation_lock(log_dir), tempfile.TemporaryDirectory(prefix="reauth-check-") as scratch:
-        monitor = PanelEvidence(log_dir, privacy)
-        options = argparse.Namespace(cli=cli, tag=TAGS[0], apply=True, log_dir=Path(scratch))
+        require(tag == TAGS[0] or expected, "请先确认单独清理的目标范围。")
+        monitor = PanelEvidence(log_dir, privacy, tag)
+        options = argparse.Namespace(cli=cli, tag=tag, apply=True, log_dir=Path(scratch), expected=expected)
         report, code = execute_locked(options, monitor)
         require(not code and report["成功"], "授权检测未完成，需核对当前标签。")
         reasons = report.get("保留原因", {})
-        pending = len(monitor.data["pending"])
+        pending = len(monitor.data[monitor.pending_key])
         stats = dict(
             checked=report["检测账号"] + pending,
             cleared=report["已移除"],
@@ -441,10 +446,14 @@ def execute_locked(args, monitor=None):
     try:
         before = accounts(args.cli)
         selected = select(before, args.tag)
+        if getattr(args, "expected", None) is not None:
+            require({key: frozenset(tags) for key, tags in selected.items()} == args.expected,
+                    "待核验的成员或标签已变化，请刷新预览。")
         if monitor:
             # 未决写入先回读；仍带标签的目标单独保留，绝不自动重放。
-            monitor.data["pending"] = [i for i in monitor.data["pending"] if i in selected]
-            for identifier in monitor.data["pending"]:
+            pending_key = monitor.pending_key
+            monitor.data[pending_key] = [i for i in monitor.data[pending_key] if i in selected]
+            for identifier in monitor.data[pending_key]:
                 selected.pop(identifier)
             monitor.save()
         failures = observed_failures(monitor.root if monitor else args.log_dir, selected)
@@ -696,6 +705,22 @@ def self_test():
             assert calls.count("clear-reauth") == 2
             current[identifier]["tags"].remove(TAGS[0])
             assert execute_panel(CLI, privacy, root)[0]["pending"] == 0
+            # A dedicated reimport cleanup must match the preview and preserve all other tags.
+            try:
+                execute_panel(CLI, privacy, root, tag=TAGS[1], expected={"stale": frozenset([TAGS[1]])})
+            except CheckError:
+                pass
+            else:
+                raise AssertionError("Stale tag membership accepted")
+            assert calls.count("clear-reauth") == 2
+            current[identifier]["tags"].append(TAGS[0])
+            guard = PanelEvidence(root, privacy)
+            guard.intent({"rows": [{"accountId": identifier}]})
+            scope = {identifier: frozenset(current[identifier]["tags"])}
+            stats, ids = execute_panel(CLI, privacy, root, tag=TAGS[1], expected=scope)
+            assert stats["cleared"] == 1 and ids == [identifier]
+            assert current[identifier]["tags"] == ["自定义", TAGS[0]]
+            assert execute_panel(CLI, privacy, root)[0]["pending"] == 1
     finally:
         globals()["accounts"], globals()["native"] = real_accounts, real_native
     print(

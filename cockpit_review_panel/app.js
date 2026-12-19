@@ -54,7 +54,7 @@ function head(){
  $('nav').innerHTML=Object.entries(indexNames).map(([k,t])=>btn('nav:'+k,t,'',active===k?'active':'',active===k?'aria-current="page"':'')).join('')
  $('local').innerHTML=`<span><i class="dot ${offline?'gray':''}"></i>${offline?(d?.demo?'合成数据演示':'脱敏快照'):env.writesEnabled?'允许标签写入':'本机只读'}</span>`+(offline||!d?'':btn('eye',show?'隐藏身份':'显示身份',show?'hide':'eye',''))
  let sub=!d?'评估仅使用本机保存的额度、订阅和请求元数据。':`${offline?'离线报告':hs[0]?.id===d.id?'最近评估':'历史评估'}　${esc(d.at)}　·　北京时间`
- let tools=offline?'':(d?btn('export','导出 Excel','down'):'')+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):'')
+ let tools=offline?'':(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):'')
  return `<div class="bar"><div><h1>${names[active]}</h1><div class="sub">${sub}</div></div><div class="actions">${tools}</div></div>`
 }
 const soon=r=>['24 小时内','1–3 天','3–7 天'].includes(r.expiry),low=r=>r.member&&r.status==='available'&&r.w!=null&&r.w<=10
@@ -213,6 +213,7 @@ document.addEventListener('click',async e=>{
  const [act,v]=a.split(':')
  try{
   if(working&&!['close','readme'].includes(act))return
+  if(tagEmailDialog.actions.has(act)){await tagEmailDialog.run(act);return}
   if(await extraAction(act,v,t))return
   switch(act){
    case 'nav':go(v,v==='labels'&&rs.some(r=>r.change)?{g:'change'}:{});break
@@ -242,4 +243,4 @@ document.addEventListener('click',async e=>{
 document.addEventListener('input',e=>{if(e.target.id==='search'){selected.clear();filters.q=e.target.value;page=1;table()}})
 document.addEventListener('change',e=>{if(e.target.dataset.select){selected.clear();filters[e.target.dataset.select]=e.target.value;page=1;table()}})
 window.addEventListener('resize',plot)
-function boot(){load().catch(e=>{$('main').innerHTML='<div class="empty">无法连接本机评估服务。请从桌面重新打开「Cockpit 账号评估」。</div>'})}
+function boot(){load().then(()=>tagEmailDialog.onStartup()).catch(e=>{$('main').innerHTML='<div class="empty">无法连接本机评估服务。请从桌面重新打开「Cockpit 账号评估」。</div>'})}

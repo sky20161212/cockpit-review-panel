@@ -19,11 +19,15 @@ internal static class CockpitReviewLauncher
     {
         if (args.Length == 0) return new[] { "serve" };
         if (args.Length == 1 && args[0] == "--allow-write") return new[] { "serve", "--allow-write" };
+        if (args.Length == 1 && args[0] == "--tag-emails") return new[] { "serve", "--tag-emails" };
+        if (args.Length == 2 && ((args[0] == "--tag-emails" && args[1] == "--allow-write")
+            || (args[0] == "--allow-write" && args[1] == "--tag-emails")))
+            return new[] { "serve", "--tag-emails", "--allow-write" };
         if (args.Length == 1 && args[0] == "--self-test") return new[] { "self-test" };
         if (args.Length == 1 && args[0] == "--demo") return new[] { "demo" };
         if (args.Length == 3 && args[0] == "--demo" && args[1] == "--output" && args[2].Length > 0)
             return new[] { "demo", "--output", Path.GetFullPath(args[2]) };
-        throw new ArgumentException("支持的参数为 --allow-write、--demo [--output 文件]、--self-test。");
+        throw new ArgumentException("支持的参数为 --tag-emails、--allow-write、--demo [--output 文件]、--self-test。");
     }
 
     [STAThread]
@@ -33,7 +37,8 @@ internal static class CockpitReviewLauncher
         // before touching the versioned cache (long user profiles can exceed MAX_PATH).
         AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
         AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
-        bool interactive = args.Length == 0 || (args.Length == 1 && (args[0] == "--demo" || args[0] == "--allow-write"));
+        bool interactive = args.Length == 0 || Array.IndexOf(args, "--tag-emails") >= 0
+            || (args.Length == 1 && (args[0] == "--demo" || args[0] == "--allow-write"));
         try
         {
             string[] command = Command(args);

@@ -13,7 +13,7 @@
 
 5 小时同档首发 · 24 小时可靠性分级 · 7 天趋势 · 默认匿名只读 · Windows 单 EXE
 
-[下载最新版](https://github.com/sky20161212/cockpit-review-panel/releases/latest/download/cockpit-review-panel-windows-x64.exe) · [核心功能](#核心功能) · [评估方案](#评估方案) · [快速开始](#快速开始) · [使用说明](#使用说明) · [常见问题](#常见问题)
+[下载最新版](https://github.com/sky20161212/cockpit-review-panel/releases/latest/download/cockpit-review-panel-windows-x64.exe) · [按标签导出邮箱](#按标签导出邮箱) · [核心功能](#核心功能) · [评估方案](#评估方案) · [快速开始](#快速开始) · [使用说明](#使用说明) · [常见问题](#常见问题)
 
 </div>
 
@@ -23,6 +23,8 @@
 >
 > 1. 从 [Releases](https://github.com/sky20161212/cockpit-review-panel/releases/latest) 下载 **[cockpit-review-panel-windows-x64.exe](https://github.com/sky20161212/cockpit-review-panel/releases/latest/download/cockpit-review-panel-windows-x64.exe)**。只需一个文件，无需安装 Python 或 Rust。
 > 2. 已在本机使用 Cockpit Tools 的用户，双击后在浏览器点 **只读评估**。没有本机数据也能用 PowerShell 运行 `.\cockpit-review-panel-windows-x64.exe --demo`，查看 8 个虚构账号的交互报告。
+>
+> 只想取邮箱清单时，打开 **按标签导出邮箱**，无需先评估。也可以直接运行 `.\cockpit-review-panel-windows-x64.exe --tag-emails`。
 
 真实评估需要当前 Windows 用户的 Cockpit Tools、CLI 和 Codex API 服务日志。EXE 内含独立的原生适配器，适用 [CC BY-NC-SA 4.0 非商业许可](native/NOTICE.md)。原创面板采用 [MIT](LICENSE)。
 
@@ -38,13 +40,33 @@
 | 标签 | 对照当前标签和建议，查看判断依据、选中预览、确认写入、回读和可用的回滚记录 |
 | 调度 | 核对服务池、暂停状态、五小时和周额度、配置下限及闲置账号 |
 | 历史、设置 | 对比快照、调整分级阈值、设置定时评估与匿名提醒 |
-| 导出 | 按范围生成 Excel，默认隐藏身份。源码版也可从已有快照生成离线 HTML |
+| 导出 | 按当前真实标签导出逐行邮箱 TXT，或按快照范围生成默认匿名的 Excel。源码版还可生成离线 HTML |
+
+## 按标签导出邮箱
+
+1. 在面板上方点 **按标签导出邮箱**。确认周围环境适合显示自定义标签名后，点 **查看本机真实标签**。
+2. 选一个标签或 **（无标签账号）**。先核对账号数、去重后邮箱数和跳过的记录。这里使用 Cockpit 当前已导入的 Codex 账号，包含池外账号，与评估快照、页面筛选和建议标签相互独立。
+3. 勾选确认，点 **下载 TXT**。浏览器保存 `cockpit-emails.txt`，UTF-8 编码，每行一个完整邮箱。程序忽略大小写去重，排除 API Key 配置和无效邮箱。下载前会重读名册，如成员、标签或邮箱有变化，需要刷新后再确认。
+
+![合成示例，四个账号中跳过一个 API Key 和一个重复地址，得到两个邮箱](docs/images/tag-emails.png)
+
+预览只显示标签名称和数量。下载文件中只有邮箱，不含密码、2FA 密钥或令牌。浏览器下载由本机服务在内存中生成，不会另存到评估历史中。关闭窗口后，下次导出需要重新确认。
+
+**单独核验授权恢复** 需要用 `--allow-write` 启动。选择“需要重新授权”或“需要重新导入”时，可以另行确认核验并清理这一个标签。核验可能通过 Cockpit 刷新额度，证据不足时保留原标签。操作不会同步其他评级。下载 TXT 本身不会改动标签。
+
+源码版也可以按精确标签名导出。下列命令各自独立，指定导出目标会直接写入本机文件，请妥善保管。省略 `--output-dir` 时默认保存在桌面的 `Cockpit标签导出` 目录。
+
+```powershell
+python export-cockpit-tag-emails.py --list-tags
+python export-cockpit-tag-emails.py --tag "优先复测" --output-dir .\exports
+python export-cockpit-tag-emails.py --untagged --output-dir .\exports
+```
 
 ## 评估方案
 
 假设请求先发给 A，遇到满载后由 B 成功完成。**近 5 小时**的同档首发统计给 A 记一次首发和一次首次满载，**近 24 小时**的最终统计给 B 记一次成功。两个视角能解释为什么总体成功率高，某些账号却经常遇到满载。
 
-固定对照档为 `gpt-6.3-astra / xhigh`。面板按顺序判断 **暂缓使用 → 优先复测 → 待评估 → 正常使用 → 观察使用**。风险规则先于样本量判断。例如，同档 40 次失败 2 次达到默认 5% 复测线，即使不足 50 次也会建议复测。其他模型仍有独立统计。
+固定对照档为 `gpt-6.3-astra / xhigh`。面板按顺序判断 **暂缓使用 → 优先复测 → 待评估 → 正常使用 → 观察使用**。风险规则先于样本量判断。例如，同档 40 次失败 2 次达到默认 5% 复测线，即使不足 50 次也会建议复测。无风险触发时，同档请求全部取消会保留为“待评估”。其他模型仍有独立统计。
 
 授权异常单独处理。首发诊断有缺口且可能改变分级时，面板保留统计并锁定标签提交。五小时余额按配置下限与 20% 中较高者初筛，仅提示差额。面板不自动修改额度下限、路由或服务成员。
 
@@ -67,6 +89,7 @@ Cockpit CLI + 本机 SQLite 日志 + 原生适配器
 | 使用场景 | 需要准备 |
 | --- | --- |
 | 查看合成演示 | Windows 10/11 x64、现代浏览器、Release 单 EXE |
+| 按标签下载邮箱 TXT | 本机 Cockpit CLI 和已导入的 Codex 账号，无需 Excel 或 API 服务日志 |
 | 评估本机账号 | [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) 及其 CLI，已生成本机 Codex API 服务日志。适配器按 1.6.x 的数据格式实现 |
 | 导出 Excel | 当前用户可启动的桌面版 Microsoft Excel |
 | 从源码运行 | Windows x64、Python 3.10+ 和下列依赖。真实评估还需构建 [Rust 适配器](docs/NATIVE.md) |
@@ -75,7 +98,9 @@ Cockpit CLI + 本机 SQLite 日志 + 原生适配器
 
 ### 方式 A · Windows 单 EXE
 
-双击后自动打开本机面板。首次启动会在 `%LOCALAPPDATA%\CockpitReviewPanel\runtime\` 展开运行环境，后续启动会核验缓存。升级前如有定时任务，请先在旧版的“设置”里关闭，再用新版重新配置。
+双击后自动打开本机面板。首次启动会在 `%LOCALAPPDATA%\CockpitReviewPanel\runtime\` 展开运行环境，后续启动会核验缓存。
+
+**从旧版升级** 时，如已启用定时任务，建议先在旧版“设置”中关闭，再到新版重新设置。新版成功保存新定时计划后，旧版计划将失去执行授权，Windows 中可能保留原任务登记。保存新版计划前，原任务仍按旧设置运行。如需定时同步，请在新版以 `--allow-write` 启动并重新确认。
 
 在下载目录打开 PowerShell，按需要选择一条命令。
 
@@ -117,7 +142,7 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 .\cockpit-review-panel-windows-x64.exe --allow-write
 ```
 
-手动写入权限仅限本次进程。授权恢复证据不足时，全量同步可能通过 Cockpit 刷新额度。程序保留自定义标签和“需要重新导入”。批量变更按账号逐一完成，遇到冲突时请先只读复核，部分变更无法自动回滚。
+手动写入权限仅限本次进程。授权恢复证据不足时，全量同步可能通过 Cockpit 刷新额度。全量同步保留自定义标签和“需要重新导入”。批量变更按账号逐一完成，遇到冲突时请先只读复核，部分变更无法自动回滚。
 
 ## 常见问题
 
@@ -151,6 +176,7 @@ cockpit-review-panel/
 ├── cockpit_review_panel/           # 浏览器界面、指标、隐私、调度、标签操作
 ├── cockpit-service-reliability.py  # 请求归属与首发诊断
 ├── plan-cockpit-member-labels.py   # 分级、预检和变更计划
+├── export-cockpit-tag-emails.py    # 标签计数、去重与逐行邮箱 TXT
 ├── demo-cockpit-review.py          # 合成数据与离线报告
 ├── tests/                          # 隔离测试
 ├── native/                         # 独立的 Rust 标签适配器

@@ -69,11 +69,15 @@ def decide(row, policy=None):
         return "优先复测", "24 小时或 5 小时失败率达到复测线"
     if all_n == 0 or n < s:
         return "待评估", "无全模型样本或同档请求不足 " + str(s) + " 次"
+    if fixed.get("cancel") == n:
+        return "待评估", "24 小时同档请求全部取消，尚无完成样本"
     if (
         f * 100 <= n * v["normalMax"]
         and all_f * 100 <= all_n * v["allMax"]
         and (rn < mn or (rh * 100 <= rn * v["hitMax"] and rf * 100 <= rn * v["normalMax"]))
     ):
+        if rn < mn:
+            return "正常使用", "24 小时失败率达标，5 小时首发样本不足，未判定首次满载率"
         return "正常使用", "同档样本达标，失败率和首次满载率符合当前规则"
     return "观察使用", "样本充足但表现有波动"
 
@@ -289,6 +293,10 @@ def selftest():
     ]
     for data, expected in tests:
         require(decide(data)[0] == expected, "阈值测试失败")
+    cancelled = row(n=50, an=50, rn=0)
+    cancelled["dayFixed"]["cancel"] = cancelled["day"]["cancel"] = 50
+    require(decide(cancelled)[0] == "待评估", "全部取消不应评为正常")
+    require("未判定" in decide(row(rn=19, rh=10))[1], "短窗未达标时应说明依据")
     try:
         decide(row(n=3, f=4))
     except ValueError:
