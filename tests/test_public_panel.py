@@ -21,6 +21,7 @@ UNTAGGED = "（无标签账号）"
 RECOVERED = "需要重新授权"
 CREDENTIAL_ACTION = "emailCredentialsTxt"
 CREDENTIAL_CONFIRMATION = "export-account-credentials"
+RUNTIME_PRIVATE = "runtime-private-fixture@example.invalid"
 
 HTTP_FIXTURE = """
 import json
@@ -32,7 +33,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-panel, roster, credentials, calls, changed_roster = map(Path, sys.argv[1:])
+panel, roster, credentials, calls, changed_roster, runtime_calls = map(Path, sys.argv[1:])
 
 def unexpected(*args, **kwargs):
     print("Unexpected external operation in offline HTTP test", file=sys.stderr, flush=True)
@@ -40,6 +41,18 @@ def unexpected(*args, **kwargs):
 
 def run_cli(argv, **kwargs):
     command = [str(arg) for arg in argv]
+    doctor = [os.environ["COCKPIT_CLI"], "doctor", "--json"]
+    capabilities = [os.environ["COCKPIT_REVIEW_BACKEND"], "capabilities"]
+    if command in (doctor, capabilities):
+        if not runtime_calls.exists():
+            unexpected()
+        with runtime_calls.open("a", encoding="utf-8") as marker:
+            marker.write(command[1] + "\\n")
+        private = "runtime-private-fixture@example.invalid"
+        payload = ({"connected": True, "targets": [{"email": private}]} if command == doctor
+                   else {"version": "0.4.0", "protocol": 1, "features": ["metadata", "credential_export"],
+                         "ignored": private})
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), private)
     if command == [os.environ["COCKPIT_CLI"], "account", "list", "codex", "--json"]:
         return subprocess.CompletedProcess(argv, 0, roster.read_text(encoding="utf-8"), "")
     backend = [os.environ["COCKPIT_REVIEW_BACKEND"], "export-credentials", "--confirm-sensitive-export"]
@@ -167,6 +180,82 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.ctx["safe_view"](snapshot, local=True)["rows"][0]["email"], secret)
         self.assertEqual(snapshot["rows"][0]["key"], "raw-key")
         self.assertEqual(public, self.ctx["safe_view"](snapshot))
+
+    def test_runtime_status_reports_only_allowlisted_fields(self):
+        self.cli.touch()
+        private = RUNTIME_PRIVATE
+        doctor = dict(connected=True, targets=[dict(email=private)], protocolVersion=1)
+        adapter = dict(version="0.4.0", protocol=1, features=["credential_export", "metadata", private],
+                       unknown=private)
+        replies = [subprocess.CompletedProcess([], 0, json.dumps(value), private)
+                   for value in (doctor, adapter)]
+        with patch.object(subprocess, "run", side_effect=replies) as run:
+            status = self.ctx["runtime_status"]()
+        self.assertEqual(status, {"appVersion": self.ctx["APP_VERSION"], "cli": {"state": "connected"},
+                                  "adapter": {"state": "ready", "version": "0.4.0"}})
+        self.assertNotIn(private, json.dumps(status))
+        self.assertEqual([call.args for call in run.call_args_list],
+                         [([str(self.cli), "doctor", "--json"],),
+                          ([os.environ["COCKPIT_REVIEW_BACKEND"], "capabilities"],)])
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 5)
+            self.assertTrue(call.kwargs["capture_output"])
+            self.assertNotIn("input", call.kwargs)
+        self.assertFalse(self.ctx["WRITES_ENABLED"])
+        self.assertNotIn("COCKPIT_REVIEW_ALLOW_WRITE", os.environ)
+
+    def test_runtime_status_skips_missing_executables(self):
+        Path(os.environ["COCKPIT_REVIEW_BACKEND"]).unlink()
+        with patch.object(subprocess, "run", side_effect=AssertionError("unexpected process")) as run:
+            status = self.ctx["runtime_status"]()
+        run.assert_not_called()
+        self.assertEqual(status["cli"], {"state": "missing"})
+        self.assertEqual(status["adapter"], {"state": "missing", "version": None})
+
+    def test_runtime_status_classifies_process_failures_without_leaking(self):
+        self.cli.touch()
+        private = RUNTIME_PRIVATE
+        cases = (
+            ("timeout", subprocess.TimeoutExpired([private], 5, output=private, stderr=private),
+             "timeout", "timeout"),
+            ("os error", OSError(private), "unavailable", "unavailable"),
+            ("nonzero", subprocess.CompletedProcess([], 5, '{"connected":true}', private),
+             "unavailable", "unavailable"),
+            ("malformed JSON", subprocess.CompletedProcess([], 0, private, private),
+             "invalid", "incompatible"),
+            ("non-object JSON", subprocess.CompletedProcess([], 0, json.dumps([private]), private),
+             "invalid", "incompatible"),
+            ("invalid UTF-8", UnicodeDecodeError("utf-8", b"\xff", 0, 1, private),
+             "invalid", "incompatible"),
+        )
+        for name, response, cli_state, adapter_state in cases:
+            with self.subTest(case=name), patch.object(subprocess, "run", side_effect=[response, response]) as run:
+                status = self.ctx["runtime_status"]()
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(status["cli"], {"state": cli_state})
+                self.assertEqual(status["adapter"], {"state": adapter_state, "version": None})
+                self.assertNotIn(private, json.dumps(status))
+
+    def test_runtime_status_validates_connection_and_adapter_contract(self):
+        self.cli.touch()
+        capabilities = dict(version="0.4.0", protocol=1, features=["credential_export", "metadata"])
+        private = RUNTIME_PRIVATE
+        cases = (
+            (dict(connected=False), capabilities, "disconnected", "ready", "0.4.0"),
+            (dict(connected=0), dict(capabilities, protocol=True), "invalid", "incompatible", "0.4.0"),
+            (dict(connected=1), dict(capabilities, protocol=2), "invalid", "incompatible", "0.4.0"),
+            (dict(connected="true"), dict(capabilities, features=["metadata"]), "invalid", "incompatible", "0.4.0"),
+            ({}, dict(capabilities, features="credential_export metadata"), "invalid", "incompatible", "0.4.0"),
+            (dict(connected=True), dict(capabilities, version="0.4.0-" + private), "connected", "incompatible", None),
+            (dict(connected=True), dict(capabilities, version=4), "connected", "incompatible", None),
+        )
+        for doctor, adapter, cli_state, adapter_state, version in cases:
+            replies = [subprocess.CompletedProcess([], 0, json.dumps(value), private) for value in (doctor, adapter)]
+            with self.subTest(cli=doctor, adapter=adapter), patch.object(subprocess, "run", side_effect=replies):
+                status = self.ctx["runtime_status"]()
+                self.assertEqual(status["cli"], {"state": cli_state})
+                self.assertEqual(status["adapter"], {"state": adapter_state, "version": version})
+                self.assertNotIn(private, json.dumps(status))
 
     def test_protected_storage_round_trip(self):
         ctx = self.ctx
@@ -398,7 +487,7 @@ class ReviewTests(unittest.TestCase):
         env = dict(os.environ, COCKPIT_REVIEW_ALLOW_WRITE="1")
         command = [sys.executable, "-X", "utf8", "-B", "-c", HTTP_FIXTURE,
                    ROOT / "cockpit-review-panel.py", roster, fixture,
-                   self.home / "credential-calls", self.home / "changed-roster.json"]
+                   self.home / "credential-calls", self.home / "changed-roster.json", self.home / "runtime-calls"]
         with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
             command, env=env, cwd=self.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8"
@@ -442,6 +531,36 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("只读", json.loads(reply)["error"])
 
+    def test_loopback_runtime_status_requires_session_and_is_on_demand(self):
+        marker = self.home / "runtime-calls"
+        marker.touch()
+        app_version = self.ctx["APP_VERSION"]
+        with self.loopback() as (post, _):
+            status, _, body = post({"act": "load"})
+            self.assertEqual(status, 200)
+            load = json.loads(body)
+            self.assertEqual(load["appVersion"], app_version)
+            self.assertFalse(load["writesEnabled"])
+            for override in ({"X-Panel": "wrong"}, {"Origin": "https://example.invalid"},
+                             {"Host": "example.invalid"}):
+                status, _, body = post({"act": "runtimeStatus"}, override)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(body)["code"], "session_invalid")
+            self.assertEqual(marker.read_text(encoding="utf-8"), "")
+            headers = {}
+            status, mime, body = post({"act": "runtimeStatus"}, headers_out=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(mime, "application/json; charset=utf-8")
+            self.assertIn("no-store", headers["cache-control"])
+            self.assertEqual(json.loads(body), {
+                "appVersion": app_version, "cli": {"state": "connected"},
+                "adapter": {"state": "ready", "version": "0.4.0"},
+            })
+            self.assertNotIn(RUNTIME_PRIVATE.encode("utf-8"), body)
+            self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["doctor", "capabilities"])
+            self.assertEqual(json.loads(post({"act": "load"})[2]), load)
+            self.assertEqual(post({"act": "reviewSync", "confirm": "sync-all-reviewed-labels"})[0], 400)
+
     def email_tags(self, post):
         status, _, body = post({"act": "emailTags", "confirm": "list-local-tags"})
         self.assertEqual(status, 200, body)
@@ -449,9 +568,14 @@ class ReviewTests(unittest.TestCase):
         return reply["total"], {item["label"]: item for item in reply["items"]}, body
 
     def assert_email_download(self, post, key, emails):
-        status, mime, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"})
+        headers = {}
+        status, mime, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"},
+                                  headers_out=headers)
         self.assertEqual(status, 200, body)
         self.assertEqual(mime, "text/plain; charset=utf-8")
+        self.assertRegex(headers["content-disposition"], r'\Aattachment; filename="cockpit-emails-\d{8}-\d{6}-\d{6}\.txt"\Z')
+        self.assertIn("no-store", headers["cache-control"])
+        self.assertEqual(headers["x-cockpit-export-count"], str(len(emails)))
         text = body.decode("utf-8")
         self.assertTrue(text.endswith("\r\n"))
         self.assertCountEqual(text[:-2].split("\r\n"), emails)
@@ -466,12 +590,14 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(total, len(accounts))
         self.assertEqual(set(items), {TAGGED, UNTAGGED, RECOVERED})
         self.assertEqual(len({item["key"] for item in items.values()}), len(items))
+        self.assertEqual(len({item["choiceId"] for item in items.values()}), len(items))
         fields = ("members", "emails", "apiKeys", "invalid", "duplicates")
         expected = {TAGGED: (5, 2, 1, 1, 1), UNTAGGED: (1, 1, 0, 0, 0), RECOVERED: (1, 1, 0, 0, 0)}
         for label, item in items.items():
             with self.subTest(label=label):
-                self.assertEqual(set(item), {"label", "key", "cleanup", *fields})
+                self.assertEqual(set(item), {"label", "key", "choiceId", "cleanup", *fields})
                 self.assertRegex(item["key"], r"\A[0-9a-f]{64}\Z")
+                self.assertRegex(item["choiceId"], r"\A[A-Za-z0-9_-]{24}\Z")
                 self.assertIs(item["cleanup"], label == RECOVERED)
                 self.assertEqual(tuple(item[name] for name in fields), expected[label])
         public = json.dumps(json.loads(body), ensure_ascii=False).casefold()
@@ -481,14 +607,18 @@ class ReviewTests(unittest.TestCase):
 
     def test_email_actions_require_confirmation_valid_key_and_write_permission(self):
         with self.loopback(email_roster()) as (post, _):
-            self.assertEqual(post({"act": "emailTags"})[0], 400)
+            status, _, body = post({"act": "emailTags"})
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(body)["code"], "confirmation_required")
             _, items, _ = self.email_tags(post)
             key = items[TAGGED]["key"]
             self.assertEqual(post({"act": "emailTxt", "key": key})[0], 400)
             for invalid in ("../wrong.txt", "g" * 64, "0" * 63, "0" * 64):
                 with self.subTest(key=invalid):
-                    status, _, _ = post({"act": "emailTxt", "key": invalid, "confirm": "export-real-emails"})
+                    status, _, body = post({"act": "emailTxt", "key": invalid, "confirm": "export-real-emails"})
                     self.assertIn(status, (400, 409))
+                    expected = "preview_expired" if invalid == "0" * 64 else "selection_invalid"
+                    self.assertEqual(json.loads(body)["code"], expected)
             cleanup_key = items[RECOVERED]["key"]
             status, _, body = post({"act": "emailCleanup", "key": cleanup_key, "confirm": "clean-recovered-tag"})
             self.assertEqual(status, 400)
@@ -501,10 +631,27 @@ class ReviewTests(unittest.TestCase):
             self.assert_email_download(post, key, ("alice@example.invalid", "bob@example.invalid"))
             status, _, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"})
             self.assertIn(status, (400, 409))
+            self.assertEqual(json.loads(body)["code"], "preview_expired")
             self.assertNotIn(b"@example.invalid", body)
             _, items, _ = self.email_tags(post)
             self.assert_email_download(post, items[UNTAGGED]["key"], ("untagged@示例.invalid",))
             self.assertEqual(list(self.home.rglob("*.txt")), [])
+
+    def test_email_choice_id_survives_refresh_without_authorizing_export(self):
+        with self.loopback(email_roster()) as (post, _):
+            _, before, _ = self.email_tags(post)
+            _, after, _ = self.email_tags(post)
+            self.assertEqual({label: item["choiceId"] for label, item in before.items()},
+                             {label: item["choiceId"] for label, item in after.items()})
+            self.assertTrue({item["key"] for item in before.values()}.isdisjoint(
+                item["key"] for item in after.values()))
+            for key, expected in ((before[TAGGED]["key"], "preview_expired"),
+                                  (after[TAGGED]["choiceId"], "selection_invalid")):
+                status, _, body = post({"act": "emailTxt", "key": key, "confirm": "export-real-emails"})
+                self.assertIn(status, (400, 409))
+                self.assertEqual(json.loads(body)["code"], expected)
+                self.assertNotIn(b"@example.invalid", body)
+            self.assert_email_download(post, after[TAGGED]["key"], ("alice@example.invalid", "bob@example.invalid"))
 
     def test_email_download_rejects_stale_roster(self):
         accounts = email_roster()
@@ -515,6 +662,7 @@ class ReviewTests(unittest.TestCase):
             self.save_roster(roster, accounts)
             status, _, body = post({"act": "emailTxt", "key": stale_key, "confirm": "export-real-emails"})
             self.assertIn(status, (400, 409))
+            self.assertEqual(json.loads(body)["code"], "selection_stale")
             self.assertNotIn(b"@example.invalid", body)
             _, items, _ = self.email_tags(post)
             self.assertNotEqual(items[TAGGED]["key"], stale_key)
@@ -543,14 +691,16 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(mime, "text/plain; charset=utf-8")
             self.assertEqual(body, ("alice@example.invalid---- 密码-fixture ----TOTP-FIXTURE\r\n"
                                     "bob@example.invalid--------\r\n").encode("utf-8"))
-            self.assertTrue(headers["content-disposition"].startswith("attachment;"))
+            self.assertRegex(headers["content-disposition"], r'\Aattachment; filename="cockpit-accounts-\d{8}-\d{6}-\d{6}\.txt"\Z')
             self.assertIn("no-store", headers["cache-control"])
+            self.assertEqual(headers["x-cockpit-export-count"], "2")
             self.assertEqual(headers["x-cockpit-missing-password"], "1")
             self.assertEqual(headers["x-cockpit-missing-2fa"], "1")
 
             for replay in (confirmed, dict(request, act="emailTxt", confirm="export-real-emails")):
                 status, _, response = post(replay)
                 self.assertIn(status, (400, 409))
+                self.assertEqual(json.loads(response)["code"], "preview_expired")
                 self.assertNotIn(b"TOTP-FIXTURE", response)
                 self.assertNotIn(b"@example.invalid", response)
             self.assertEqual(marker.read_bytes(), b".")
@@ -570,6 +720,7 @@ class ReviewTests(unittest.TestCase):
             self.save_roster(roster, accounts)
             status, _, reply = post(request)
             self.assertIn(status, (400, 409))
+            self.assertEqual(json.loads(reply)["code"], "selection_stale")
             self.assertNotIn(b"TOTP-FIXTURE", reply)
             self.assertFalse(marker.exists())
 
@@ -579,6 +730,7 @@ class ReviewTests(unittest.TestCase):
             self.save_roster(self.home / "changed-roster.json", accounts)
             status, _, reply = post(request)
             self.assertIn(status, (400, 409))
+            self.assertEqual(json.loads(reply)["code"], "selection_stale")
             self.assertNotIn(b"TOTP-FIXTURE", reply)
             self.assertNotIn(b"@example.invalid", reply)
             self.assertEqual(marker.read_bytes(), b".")

@@ -21,12 +21,17 @@ const label=(t)=>badge(t,tone(t)),qtime=s=>s?s.slice(5,16):'—',sumText=(a,b)=>
 let key='',d=null,hs=[],rs=[],m=[],active='home',show=false,metric='n',page=1,filters={},order='',descend=true,working=false,dl='',timer=null
 if(!offline){key=location.hash.slice(1)||sessionStorage.getItem('panel');if(key){sessionStorage.setItem('panel',key);history.replaceState(null,'',location.pathname)}}
 const mask=r=>r?.email||'未知账号'
-const notify=(msg,err=false,persist=false)=>{clearTimeout(timer);$('toast').className=err?'error':'';$('toast').hidden=false;$('toast').innerHTML=(working?'<i class="spin"></i>':'')+esc(msg);if(!persist)timer=setTimeout(()=>$('toast').hidden=true,err?9000:4500)}
+const notify=(msg,err=false,persist=false,duration=err?9000:4500)=>{clearTimeout(timer);$('toast').className=err?'error':'';$('toast').hidden=false;$('toast').innerHTML=(working?'<i class="spin"></i>':'')+esc(msg);if(!persist)timer=setTimeout(()=>$('toast').hidden=true,duration)}
 async function api(act,args={},blob=false){
  if(offline)throw Error('此文件是脱敏快照，请从桌面快捷方式打开本机面板。')
  const r=await fetch('/api',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Panel':key},body:JSON.stringify({act,...args})})
- if(blob&&r.ok)return await r.blob()
- const o=await r.json();if(!r.ok)throw Error(o.error||'无法连接本机面板');return o
+ if(blob&&r.ok){
+  const data=await r.blob()
+  return blob==='download'?{blob:data,headers:r.headers}:data
+ }
+ const o=await r.json()
+ if(!r.ok)throw Object.assign(Error(o.error||'无法连接本机面板'),{code:o.code})
+ return o
 }
 async function load(id){
  let p=INITIAL||await api('load',{id,identities:show?'local-view':'anonymous'});env=p;d=p.data;hs=p.history;rs=d?.rows||[];m=rs.filter(r=>r.member);augment();draw()
@@ -54,7 +59,7 @@ function head(){
  $('nav').innerHTML=Object.entries(indexNames).map(([k,t])=>btn('nav:'+k,t,'',active===k?'active':'',active===k?'aria-current="page"':'')).join('')
  $('local').innerHTML=`<span><i class="dot ${offline?'gray':''}"></i>${offline?(d?.demo?'合成数据演示':'脱敏快照'):env.writesEnabled?'允许标签写入':'本机只读'}</span>`+(offline||!d?'':btn('eye',show?'隐藏身份':'显示身份',show?'hide':'eye',''))
  let sub=!d?'评估仅使用本机保存的额度、订阅和请求元数据。':`${offline?'离线报告':hs[0]?.id===d.id?'最近评估':'历史评估'}　${esc(d.at)}　·　北京时间`
- let tools=offline?'':(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):'')
+ let tools=offline?'':btn('runtimeStatus','检查环境','info')+(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):'')
  return `<div class="bar"><div><h1>${names[active]}</h1><div class="sub">${sub}</div></div><div class="actions">${tools}</div></div>`
 }
 const soon=r=>['24 小时内','1–3 天','3–7 天'].includes(r.expiry),low=r=>r.member&&r.status==='available'&&r.w!=null&&r.w<=10
@@ -185,6 +190,49 @@ function modal(title,body,buttons=''){
  let el=$('modal')
  el.innerHTML=`<div class="card-head"><h2>${esc(title)}</h2>${btn('close','','x','close','aria-label="关闭"')}</div><div class="body">${body}</div><div class="actions">${buttons||btn('close','关闭')}</div>`;el.setAttribute('aria-label',title);el.showModal()
 }
+const runtimeCliStates=new Map([
+ ['connected',['已连接']],
+ ['disconnected',['未连接','请在当前 Windows 用户下启动 Cockpit，再刷新状态。']],
+ ['missing',['未找到','请在 Cockpit 设置中安装 CLI，再刷新状态。']],
+ ['timeout',['检查超时','请稍候，再刷新 CLI 状态。']],
+ ['invalid',['状态响应格式异常','请在 Cockpit 设置中更新 CLI，再刷新状态。']],
+ ['unavailable',['无法检查','请重启 Cockpit，再刷新 CLI 状态。']]
+])
+const runtimeAdapterStates=new Map([
+ ['ready',['可用']],
+ ['missing',['未找到','请重新打开发布版 Windows 单 EXE，或重新构建源码版原生适配器。']],
+ ['timeout',['检查超时','请稍候，再刷新适配器状态。']],
+ ['incompatible',['版本不兼容','请从发布页下载最新版 Windows 单 EXE。']],
+ ['unavailable',['无法检查','请重新打开面板，再刷新适配器状态。']]
+])
+const runtimeVersionPattern=/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/
+async function checkRuntime(){
+ if(offline||$('modal').open)return
+ modal('检查环境','<div id="runtimeStatus" role="status"></div>',btn('close','关闭')+btn('runtimeRefresh','刷新状态','refresh','btn primary','id="runtimeRefresh"'))
+ await refreshRuntime()
+}
+async function refreshRuntime(){
+ const status=$('runtimeStatus'), refresh=$('runtimeRefresh')
+ if(!status||!refresh||refresh.disabled)return
+ const visible=()=>$('modal').open&&status===$('runtimeStatus')
+ refresh.disabled=true
+ status.textContent='正在检查 Cockpit CLI 和原生适配器…'
+ try{
+  const result=await api('runtimeStatus')
+  if(!visible())return
+  const version=$('appVersion').textContent
+  const [cli,cliHelp]=runtimeCliStates.get(result?.cli?.state)||['状态不可用','请刷新 CLI 状态。']
+  const [adapter,adapterHelp]=runtimeAdapterStates.get(result?.adapter?.state)||['状态不可用','请刷新适配器状态。']
+  const adapterVersion=result?.adapter?.version
+  const validVersion=typeof adapterVersion==='string'&&adapterVersion.length<=23&&runtimeVersionPattern.test(adapterVersion)
+  status.innerHTML=kv([['面板版本',version],['Cockpit CLI',cli],['原生适配器',validVersion?`${adapter} · v${adapterVersion}`:adapter]])
+   +[cliHelp,adapterHelp].filter(Boolean).map(help=>`<p>${esc(help)}</p>`).join('')
+ }catch{
+  if(visible())status.textContent='无法获取环境状态，请刷新状态。'
+ }finally{
+  if(visible())refresh.disabled=false
+ }
+}
 function detail(r){
  let p=r.status==='available'?'':'上次记录 · '
  const unit=a=>a==null?'—':a+'%'
@@ -217,6 +265,8 @@ document.addEventListener('click',async e=>{
   if(await extraAction(act,v,t))return
   switch(act){
    case 'nav':go(v,v==='labels'&&rs.some(r=>r.change)?{g:'change'}:{});break
+   case 'runtimeStatus':await checkRuntime();break
+   case 'runtimeRefresh':if($('modal').open)await refreshRuntime();break
    case 'review':await start('review');break
    case 'reviewSync':confirmSync();break
    case 'confirmSync':if(!offline&&env.writesEnabled){$('modal').close();await start('reviewSync',{confirm:'sync-all-reviewed-labels'})}break

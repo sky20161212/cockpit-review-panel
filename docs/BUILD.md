@@ -10,7 +10,8 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 ./scripts/collect-cockpit-native-licenses.ps1 -Manifest native/Cargo.lock -Output native/THIRD_PARTY_LICENSES.txt
 python scripts/build-cockpit-panel-payload.py --repo . --downloads build/downloads --native native/target/release/cockpit-tag-review.exe --output build/payload.zip
 ./launcher/build.ps1 -Archive build/payload.zip -OutputDir dist
-python scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe
+cargo build --release --locked --manifest-path native/Cargo.toml --features test-fixtures --bin cockpit-test-fixture
+python scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe --fixture-writer native/target/release/cockpit-test-fixture.exe
 ```
 
 构建器从官方源下载下表中的三个文件，校验 SHA-256，再解包并实际运行嵌入解释器验证 COM、DPAPI、SQLite 和 lxml 的导入。后续构建可以复用已校验的下载缓存。官方记录见 [Python 3.13.17](https://www.python.org/downloads/release/python-31317/)、[pywin32 312](https://pypi.org/project/pywin32/312/#files) 和 [lxml 6.2.1](https://pypi.org/project/lxml/6.2.1/#files)。
@@ -46,5 +47,7 @@ PowerShell 脚本可使用 `Start-Process -Wait -PassThru` 获取图形子系统
 推送形如 `v2.0.0` 的 Git 标签，或在 GitHub Actions 的 **Windows release → Run workflow** 中填写一个已有标签。手工触发会检出输入标签对应的提交。Windows runner 先运行合成回归和 Python 自检，再构建单 EXE，在隔离的模拟用户目录中运行 EXE 自检、缓存修复和离线 HTML 核验。构建任务只有仓库读取权限。
 
 发布任务复核远端标签的提交和可执行文件的 SHA-256，读取同一提交的 `docs/RELEASE.md` 作为正文。下载附件为 `cockpit-review-panel-windows-x64.exe` 和 `SHA256SUMS.txt`。GitHub 还会自动显示由标签生成的源码归档。发布任务使用该次工作流的 `GITHUB_TOKEN` 和仓库内容写权限。如仓库策略限制该权限，发布任务会报告 GitHub 错误。[GitHub CLI Release 创建命令](https://cli.github.com/manual/gh_release_create)
+
+发布验收必须传入 `--fixture-writer`，以覆盖包内真实适配器对上游格式合成账号的读取、身份不一致拦截，以及读取前后文件不变。仍保留模拟响应的错误分支测试。可选 `--ui-output <目录>` 会额外使用本机 Chrome 和 Playwright 检查下载文件、完整度提示、刷新后选择及环境面板；云端不要求安装浏览器依赖。夹具程序只供测试，打包器仅接收正式适配器。
 
 下载后可在文件所在目录执行 `Get-FileHash -Algorithm SHA256 ./cockpit-review-panel-windows-x64.exe`，对照同一 Release 的 `SHA256SUMS.txt`。

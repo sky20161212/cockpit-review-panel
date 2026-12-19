@@ -29,7 +29,7 @@ EXPECTED_CREDENTIALS = (
 PRIVATE_FIXTURE_FIELDS = (b"@example.invalid", b"fixture-id", b"synthetic-password-", FIXTURE_TWO_FACTOR.encode("ascii"))
 
 
-def check_email_api(connection, headers, fixture, invocations):
+def check_email_api(connection, headers, fixture=None, invocations=None, roster=None):
     def post(**request):
         connection.request("POST", "/api", json.dumps(request), headers)
         response = connection.getresponse()
@@ -42,7 +42,7 @@ def check_email_api(connection, headers, fixture, invocations):
         item = next(row for row in json.loads(raw)["items"] if row["label"] == "示例分组")
         if (item["members"], item["emails"], item["duplicates"], item["apiKeys"]) != (4, 2, 1, 1):
             raise ValueError("Unexpected tag statistics")
-        return item["key"]
+        return item
 
     def require_rejected(request):
         status, response_headers, raw = post(**request)
@@ -50,33 +50,56 @@ def check_email_api(connection, headers, fixture, invocations):
                 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS)):
             raise ValueError("A rejected export returned an attachment or private fields")
 
-    request = dict(act="emailTxt", confirm="export-real-emails", key=preview_key())
+    first, second = preview_key(), preview_key()
+    if first["choiceId"] != second["choiceId"] or first["key"] == second["key"]:
+        raise ValueError("Refreshing tags did not preserve choices and rotate consent keys")
+    require_rejected(dict(act="emailTxt", confirm="export-real-emails", key=first["key"]))
+    request = dict(act="emailTxt", confirm="export-real-emails", key=second["key"])
     status, response_headers, txt = post(**request)
-    if status != 200 or response_headers.get("Content-Type") != "text/plain; charset=utf-8" or txt != EXPECTED_TXT:
+    if (status != 200 or response_headers.get("Content-Type") != "text/plain; charset=utf-8" or txt != EXPECTED_TXT
+            or response_headers.get("X-Cockpit-Export-Count") != "2"
+            or not re.fullmatch(r'attachment; filename="cockpit-emails-\d{8}-\d{6}-\d{6}\.txt"', response_headers.get("Content-Disposition", ""))):
         raise ValueError("Incorrect packaged TXT")
     require_rejected(request)
 
-    request = dict(act="emailCredentialsTxt", key=preview_key())
+    request = dict(act="emailCredentialsTxt", key=preview_key()["key"])
     require_rejected(request)
     require_rejected(dict(request, confirm="export-real-emails"))
-    if invocations.exists():
+    if invocations is not None and invocations.exists():
         raise ValueError("Backend was called before credential export confirmation")
 
     request["confirm"] = "export-account-credentials"
     status, response_headers, txt = post(**request)
     if (status != 200 or txt != EXPECTED_CREDENTIALS
             or response_headers.get("Content-Type") != "text/plain; charset=utf-8"
-            or response_headers.get("Content-Disposition") != 'attachment; filename="cockpit-accounts.txt"'
+            or not re.fullmatch(r'attachment; filename="cockpit-accounts-\d{8}-\d{6}-\d{6}\.txt"', response_headers.get("Content-Disposition", ""))
+            or response_headers.get("X-Cockpit-Export-Count") != "2"
             or response_headers.get("Cache-Control") != "no-store, private"
             or response_headers.get("X-Cockpit-Missing-Password") != "1"
             or response_headers.get("X-Cockpit-Missing-2FA") != "1"):
         raise ValueError("Incorrect packaged credential TXT or download headers")
     require_rejected(request)
     require_rejected(dict(request, act="emailTxt", confirm="export-real-emails"))
-    if invocations.read_text(encoding="ascii").splitlines() != ["export-credentials"]:
+    if invocations is not None and invocations.read_text(encoding="ascii").splitlines() != ["export-credentials"]:
         raise ValueError("Expected exactly one backend call for the confirmed export")
 
-    request["key"] = preview_key()
+    if fixture is None:
+        original = roster.read_bytes()
+        changed = json.loads(original)
+        changed[1]["email"] = "different@example.invalid"
+        try:
+            roster.write_text(json.dumps(changed), encoding="ascii")
+            request["key"] = preview_key()["key"]
+            status, response_headers, body = post(**request)
+            if status != 400 or json.loads(body).get("code") != "selection_stale" or response_headers.get("Content-Disposition"):
+                raise ValueError("The actual native adapter did not reject mismatched roster identity")
+            if any(field in body for field in PRIVATE_FIXTURE_FIELDS):
+                raise ValueError("The actual adapter failure exposed private fields")
+        finally:
+            roster.write_bytes(original)
+        return
+
+    request["key"] = preview_key()["key"]
     original = fixture.read_bytes()
     conflicting = json.loads(original)
     conflicting["rows"][-1]["account_password"] = "synthetic-password-conflict"
@@ -99,11 +122,12 @@ def credential_fixture(profile):
         b'type "%~dp0synthetic-credentials.json"\r\n'
     )
     fixture = profile / "synthetic-credentials.json"
+    accounts = json.loads((profile / "synthetic.json").read_text(encoding="utf-8"))
     rows = [
-        dict(id=f"fixture-id-{i}", email=name + "@example.invalid",
+        dict(id=account["id"], email=account["email"],
              account_password=FIXTURE_PASSWORD if i != 1 else None,
              two_factor_secret=FIXTURE_TWO_FACTOR if i != 1 else None)
-        for i, name in enumerate(("alpha", "beta", "ALPHA"))
+        for i, account in enumerate(accounts[:3])
     ]
     fixture.write_text(json.dumps(dict(rows=rows)), encoding="ascii")
     return backend, fixture, profile / "backend-calls.txt"
@@ -130,14 +154,21 @@ def check_email_browser(url, output):
         page = browser.new_page(accept_downloads=True, viewport={"width": 1366, "height": 860})
         page.set_default_timeout(10000)
         errors, calls = [], []
+        fail_next = False
         page.on("pageerror", lambda error: errors.append(type(error).__name__))
 
         def intercept(route):
+            nonlocal fail_next
             if urlsplit(route.request.url).netloc != url.netloc:
                 route.abort()
                 return
             if route.request.method == "POST":
                 calls.append(route.request.post_data_json)
+                if fail_next and route.request.post_data_json.get("act") == "emailCredentialsTxt":
+                    fail_next = False
+                    route.fulfill(status=400, content_type="application/json", body=json.dumps({
+                        "code":"credential_conflict", "error":"synthetic-password-private-error"}))
+                    return
             route.continue_()
 
         def preview():
@@ -149,10 +180,10 @@ def check_email_browser(url, output):
             if any(field in body for field in PRIVATE_FIXTURE_FIELDS):
                 raise AssertionError("The browser displayed a private preview field")
 
-        def download(filename, expected):
+        def download(kind, expected):
             with page.expect_download() as event:
                 page.locator("#emailDownload").click()
-            if event.value.suggested_filename != filename or event.value.path().read_bytes() != expected:
+            if not re.fullmatch(r"cockpit-" + kind + r"-\d{8}-\d{6}-\d{6}\.txt", event.value.suggested_filename) or event.value.path().read_bytes() != expected:
                 raise AssertionError("Incorrect browser download filename or contents")
             page.locator("#modal").wait_for(state="hidden")
 
@@ -176,8 +207,16 @@ def check_email_browser(url, output):
             raise AssertionError("Read-only session offered a write")
         page.locator("#emailTag").select_option(label="示例分组")
         page.locator("#emailConsent").check()
+        previous_key = page.locator("#emailTag").input_value()
+        page.locator("#emailListButton").click()
+        page.wait_for_function("old => document.getElementById('emailTag').value !== '' && document.getElementById('emailTag').value !== old", arg=previous_key)
+        if page.locator("#emailTag option:checked").inner_text() != "示例分组" or page.locator("#emailConsent").is_checked():
+            raise AssertionError("Refresh lost the choice or retained stale consent")
+        page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-emails.png")
-        download("cockpit-emails.txt", EXPECTED_TXT)
+        download("emails", EXPECTED_TXT)
+        if "2" not in page.locator("#toast").inner_text():
+            raise AssertionError("Missing email export count")
         reopen()
         preview()
 
@@ -188,21 +227,45 @@ def check_email_browser(url, output):
                 raise AssertionError("Changing the export format did not clear consent")
         check_private_fields()
         page.locator("#emailConsent").check()
+        fail_next = True
+        page.locator("#emailDownload").click()
+        page.locator("#emailStatus").filter(has_text="冲突").wait_for()
+        if not page.locator("#emailConsent").is_disabled() or "private-error" in page.locator("body").inner_text():
+            raise AssertionError("Failed export did not require refresh or exposed a raw diagnostic")
+        page.screenshot(path=output / "export-error.png")
+        previous_key = page.locator("#emailTag").input_value()
+        page.locator("#emailListButton").click()
+        page.wait_for_function("old => document.getElementById('emailTag').value !== '' && document.getElementById('emailTag').value !== old", arg=previous_key)
+        if page.locator("#emailConsent").is_checked():
+            raise AssertionError("Retry refresh retained export consent")
+        page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-credentials.png")
-        download("cockpit-accounts.txt", EXPECTED_CREDENTIALS)
+        download("accounts", EXPECTED_CREDENTIALS)
+        summary = page.locator("#toast").inner_text()
+        if not all(value in summary for value in ("2", "密码", "1", "2FA")):
+            raise AssertionError("Missing credential completeness summary")
+        page.screenshot(path=output / "export-summary.png")
         check_private_fields()
         reopen()
 
         exports = [(call.get("act"), call.get("confirm")) for call in calls
                    if call.get("act") in {"emailTxt", "emailCredentialsTxt", "emailCleanup"}]
         if errors or exports != [("emailTxt", "export-real-emails"),
+                                 ("emailCredentialsTxt", "export-account-credentials"),
                                  ("emailCredentialsTxt", "export-account-credentials")]:
             raise AssertionError("Unexpected browser event")
+        page.locator("#modal [data-act='close']").first.click()
+        page.locator("[data-act='runtimeStatus']").first.click()
+        page.wait_for_function("() => document.getElementById('runtimeRefresh') && !document.getElementById('runtimeRefresh').disabled")
+        health = page.locator("#runtimeStatus").inner_text()
+        if "0.4.0" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
+            raise AssertionError("The runtime status panel did not display verified readiness")
+        page.screenshot(path=output / "runtime-status.png")
         browser.close()
     print("Verified packaged browser consent, private previews, both TXT formats and dialog reset.")
 
 
-def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output=None):
+def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output=None, real_native=False):
     """Capture the actual browser-open request, then read the isolated live panel."""
     address = profile / "local-session.txt"
     address.unlink(missing_ok=True)
@@ -212,8 +275,12 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
     args = [delivered, "--allow-write"] if allow_write else [delivered]
     if tag_emails:
         args.append("--tag-emails")
-        backend, fixture, invocations = credential_fixture(profile)
-        child_env["COCKPIT_REVIEW_BACKEND"] = str(backend)
+        fixture = invocations = None
+        if not real_native:
+            backend, fixture, invocations = credential_fixture(profile)
+            child_env["COCKPIT_REVIEW_BACKEND"] = str(backend)
+    vault = profile / ".cockpit_tools"
+    original_vault = {str(p.relative_to(vault)): p.read_bytes() for p in vault.rglob("*") if p.is_file()}
     process = subprocess.Popen(args, env=child_env, cwd=profile)
     try:
         deadline = time.monotonic() + 45
@@ -238,11 +305,19 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                 raise ValueError("Live panel did not honor the explicit write permission")
             if state.get("openTagEmails") is not tag_emails:
                 raise ValueError("Unexpected email dialog startup mode")
+            if state.get("appVersion") != "0.4.0":
+                raise ValueError("Missing release version")
             if tag_emails:
-                check_email_api(connection, headers, fixture, invocations)
+                if real_native:
+                    connection.request("POST", "/api", '{"act":"runtimeStatus"}', headers)
+                    response = connection.getresponse()
+                    health = json.loads(response.read())
+                    if response.status != 200 or health != dict(appVersion="0.4.0", cli=dict(state="connected"), adapter=dict(state="ready", version="0.4.0")):
+                        raise ValueError("The actual bundled adapter or doctor failed readiness")
+                check_email_api(connection, headers, fixture, invocations, profile / "synthetic.json")
                 if ui_output is not None:
                     check_email_browser(url, ui_output)
-                    if invocations.read_text(encoding="ascii").splitlines() != ["export-credentials"] * 3:
+                    if invocations is not None and invocations.read_text(encoding="ascii").splitlines() != ["export-credentials"] * 3:
                         raise ValueError("Expected one backend call for the confirmed browser export")
                 check_no_saved_credentials(profile)
         finally:
@@ -253,9 +328,11 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], check=True,
                            stdout=subprocess.DEVNULL, timeout=20)
         process.wait(timeout=20)
+    if {str(p.relative_to(vault)): p.read_bytes() for p in vault.rglob("*") if p.is_file()} != original_vault:
+        raise ValueError("The read-only export changed the synthetic account store")
 
 
-def verify(executable, ui_output=None):
+def verify(executable, ui_output=None, fixture_writer=None):
     binary = executable.read_bytes()
     pe = struct.unpack_from("<I", binary, 0x3C)[0]
     if (binary[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", binary, pe+4)[0] != 0x8664
@@ -270,17 +347,25 @@ def verify(executable, ui_output=None):
         delivered = root / "评估 工具.exe"
         shutil.copyfile(executable, delivered)
         profile = root / "synthetic-profile"
-        profile.mkdir()
+        if fixture_writer:
+            subprocess.run([fixture_writer, "prepare", profile], check=True, capture_output=True, timeout=30)
+            # The test-only writer must never replace an existing profile.
+            duplicate = subprocess.run([fixture_writer, "prepare", profile], capture_output=True, timeout=30)
+            if duplicate.returncode == 0:
+                raise ValueError("Synthetic fixture writer accepted an existing profile")
+        else:
+            profile.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("COCKPIT")}
         env.update({k: str(profile) for k in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "TMP", "TEMP")})
         # The isolated process can only use this synthetic CLI, never the installed profile.
         fake_cli = profile / "roster.cmd"
-        fake_cli.write_bytes(b'@echo off\r\nif not "%*"=="account list codex --json" exit /b 1\r\ntype "%~dp0synthetic.json"\r\n')
+        fake_cli.write_bytes(b'@echo off\r\nif "%*"=="doctor --json" (echo {"connected":true,"protocolVersion":1,"targets":[]} & exit /b 0)\r\nif not "%*"=="account list codex --json" exit /b 1\r\ntype "%~dp0synthetic.json"\r\n')
         records = [dict(id=f"fixture-id-{i}", plan="API_KEY" if i == 3 else "Plus",
                         email=name + "@example.invalid",
                         tags=["示例分组"] + (["需要重新授权"] if not i else []))
                    for i, name in enumerate(["alpha", "beta", "ALPHA", "skip"])]
-        (profile / "synthetic.json").write_text(json.dumps(records), encoding="ascii")
+        if not fixture_writer:
+            (profile / "synthetic.json").write_text(json.dumps(records), encoding="ascii")
         env["COCKPIT_CLI"] = str(fake_cli)
 
         def run(*args):
@@ -296,9 +381,14 @@ def verify(executable, ui_output=None):
             raise ValueError("Expected exactly one extracted runtime")
         if not (caches[0] / "cockpit-tag-review.exe").is_file():
             raise ValueError("Missing bundled native adapter")
+        if list(caches[0].rglob("*test-fixture*")):
+            raise ValueError("A test-only fixture writer was included in the delivered payload")
         verify_gui(delivered, profile, env, allow_write=False)
         verify_gui(delivered, profile, env, allow_write=True)
-        verify_gui(delivered, profile, env, allow_write=False, tag_emails=True, ui_output=ui_output)
+        verify_gui(delivered, profile, env, allow_write=False, tag_emails=True)
+        if fixture_writer:
+            verify_gui(delivered, profile, env, allow_write=False, tag_emails=True,
+                       ui_output=ui_output, real_native=True)
         stylesheet = caches[0] / "cockpit_review_panel" / "v2.css"
         original_css = stylesheet.read_bytes()
         stylesheet.write_bytes(b"/* synthetic cache-integrity probe */")
@@ -319,6 +409,8 @@ def verify(executable, ui_output=None):
         if "fixture-" in html or "@example.invalid" in html or str(profile) in html:
             raise ValueError("Private fixture detail in exported demo")
     print("Verified x64 GUI launch, write permission, single-use TXT exports, self-test, cache repair and offline demo HTML.")
+    if fixture_writer:
+        print("Verified actual bundled native adapter against synthetic encrypted accounts, identity binding and unchanged store.")
 
 
 if __name__ == "__main__":
@@ -331,5 +423,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--ui-output", type=Path, help="Also check the GUI in an isolated Chrome browser")
+    parser.add_argument("--fixture-writer", type=Path, help="Test-only native fixture binary, required for actual-adapter coverage")
     options = parser.parse_args()
-    verify(options.exe.resolve(), options.ui_output)
+    verify(options.exe.resolve(), options.ui_output, options.fixture_writer.resolve() if options.fixture_writer else None)

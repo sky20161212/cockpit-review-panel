@@ -2,6 +2,29 @@
 const tagEmailDialog = (() => {
  const actions = new Set(['tagEmails', 'emailTags', 'emailTxt', 'emailCleanupPreview', 'emailCleanupBack', 'emailCleanup'])
  const protectedLabels = new Set(['需要重新授权', '需要重新导入'])
+ const errors = new Map([
+  ['cli_missing', '未找到 Cockpit CLI。请在「检查环境」中查看状态。'],
+  ['cli_timeout', 'Cockpit CLI 响应超时。'],
+  ['cli_unavailable', '无法连接 Cockpit CLI。请确认 Cockpit 已启动。'],
+  ['roster_invalid', '本机名册格式异常。请在 Cockpit 中检查名册。'],
+  ['adapter_missing', '未找到原生适配器。请检查面板安装。'],
+  ['adapter_timeout', '原生适配器响应超时。'],
+  ['adapter_unavailable', '原生适配器暂不可用。请在「检查环境」中查看状态。'],
+  ['adapter_incompatible', '原生适配器版本不兼容。请检查面板安装。'],
+  ['credential_invalid', '本机账号资料格式异常。请在 Cockpit 中检查资料。'],
+  ['credential_conflict', '同一邮箱存在相互冲突的账号资料。请先在 Cockpit 中核对。'],
+  ['format_unsupported', '所选字段无法写入三列 TXT。请检查换行、分隔符和字段末尾的短横线。'],
+  ['selection_stale', '所选标签的账号范围已变化。'],
+  ['preview_expired', '标签预览已过期。'],
+  ['selection_invalid', '当前选择已失效。'],
+  ['empty_selection', '当前标签没有可导出的邮箱。'],
+  ['write_failed', '未能确认标签清理结果。请核对列表，并重新运行只读评估。'],
+  ['export_failed', '未能生成 TXT。'],
+  ['unsupported_account', '所选标签含不支持此操作的账号。'],
+  ['confirmation_required', '此操作需要重新确认。'],
+  ['busy', '另一项本机操作正在进行，请稍候。'],
+  ['session_invalid', '本机会话已失效。请从桌面重新打开面板。']
+ ])
  let current = null
  let cleanupPending = false
  let startupHandled = false
@@ -14,6 +37,10 @@ const tagEmailDialog = (() => {
 
  function visible(session) {
   return session === current && $('modal').open && !!$('emailStatus')
+ }
+
+ function errorText(error, fallback) {
+  return errors.get(error?.code) || fallback
  }
 
  function onStartup() {
@@ -32,7 +59,7 @@ const tagEmailDialog = (() => {
   $('emailTag').disabled = busy || !session.items.size
   $('emailFormat').disabled = busy || session.confirming || !item?.emails
   $('emailListButton').disabled = busy
-  $('emailConsent').disabled = busy || !item?.emails || session.confirming
+  $('emailConsent').disabled = busy || session.needsRefresh || !item?.emails || session.confirming
   $('emailDownload').disabled = $('emailConsent').disabled || !$('emailConsent').checked
   $('emailCleanupSection').hidden = !mayClean(item)
   $('emailCleanupStart').hidden = session.confirming
@@ -75,7 +102,7 @@ const tagEmailDialog = (() => {
   if (offline || d?.demo || $('modal').open) return
   if (cleanupPending) return notify('上一次授权核验仍在进行，请稍后再打开。')
   discard()
-  const session = current = {items: new Map(), busy: false, confirming: false}
+  const session = current = {items: new Map(), busy: false, confirming: false, needsRefresh: false}
   const body = `
    <p>从本机当前名册选择一个标签，按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
    <div id="emailTools">
@@ -113,7 +140,7 @@ const tagEmailDialog = (() => {
 
  async function list(session, message = '') {
   const menu = $('emailTag')
-  const previousKey = menu.value
+  const previousChoice = session.items.get(menu.value)?.choiceId
   session.busy = true
   session.items.clear()
   menu.replaceChildren(new Option('请选择一个标签', ''))
@@ -126,16 +153,17 @@ const tagEmailDialog = (() => {
     // Option sets its text as plain text, including any HTML in a custom name.
     menu.add(new Option(item.label, item.key))
     session.items.set(item.key, item)
+    if (previousChoice && item.choiceId === previousChoice) menu.value = item.key
    }
-   if (session.items.has(previousKey)) menu.value = previousKey
+   session.needsRefresh = false
    $('emailPicker').hidden = !session.items.size
    $('emailStatus').textContent = message + (session.items.size ? '' : '当前名册没有可选标签。')
-  } catch {
+  } catch (error) {
    if (!visible(session)) return
    session.items.clear()
    menu.replaceChildren()
    $('emailPicker').hidden = true
-   $('emailStatus').textContent = message + '无法读取标签。请确认 Cockpit 已启动，再刷新列表。'
+   $('emailStatus').textContent = message + errorText(error, '无法读取本机标签。') + '请刷新标签列表。'
   } finally {
    if (visible(session)) {
     session.busy = false
@@ -146,9 +174,26 @@ const tagEmailDialog = (() => {
   }
  }
 
+ function downloadName(headers, credentials) {
+  const kind = credentials ? 'accounts' : 'emails'
+  const name = /^attachment; filename="(cockpit-(?:emails|accounts)-\d{8}-\d{6}-\d{6}\.txt)"$/.exec(headers.get('Content-Disposition') || '')?.[1]
+  if (name?.startsWith(`cockpit-${kind}-`)) return name
+  const now = new Date()
+  const pad = (n, width = 2) => String(n).padStart(width, '0')
+  const date = `${pad(now.getFullYear(), 4)}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+  const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  return `cockpit-${kind}-${date}-${time}-${pad(now.getMilliseconds() * 1000, 6)}.txt`
+ }
+
+ function downloadCount(headers, name) {
+  const value = headers.get(name)
+  const count = Number(value)
+  return value && /^\d+$/.test(value) && Number.isSafeInteger(count) ? fmt(count) : '—'
+ }
+
  async function downloadTxt(session) {
   const key = $('emailTag').value
-  if (!session.items.get(key)?.emails || !$('emailConsent').checked || session.confirming) return
+  if (!session.items.get(key)?.emails || !$('emailConsent').checked || session.confirming || session.needsRefresh) return
   const credentials = $('emailFormat').value === 'credentials'
   const action = credentials ? 'emailCredentialsTxt' : 'emailTxt'
   const confirm = credentials ? 'export-account-credentials' : 'export-real-emails'
@@ -156,17 +201,14 @@ const tagEmailDialog = (() => {
   controls(session)
   $('emailStatus').textContent = '正在生成 TXT…'
   try {
-   const blob = await api(action, {key, confirm}, true)
+   const {blob, headers} = await api(action, {key, confirm}, 'download')
    if (!visible(session)) return
-   if (!blob.size) {
-    await list(session, '当前已无可导出的邮箱。')
-    return
-   }
+   if (!blob.size) throw Object.assign(new Error(), {code: 'empty_selection'})
    const url = URL.createObjectURL(blob)
    const link = document.createElement('a')
    try {
     link.href = url
-    link.download = credentials ? 'cockpit-accounts.txt' : 'cockpit-emails.txt'
+    link.download = downloadName(headers, credentials)
     document.body.append(link)
     link.click()
    } finally {
@@ -175,13 +217,16 @@ const tagEmailDialog = (() => {
    }
    $('modal').close()
    discard()
-   notify(credentials ? '已开始下载账号资料 TXT。' : '已开始下载邮箱 TXT。')
-  } catch {
+   const rows = downloadCount(headers, 'X-Cockpit-Export-Count')
+   const missing = credentials
+    ? `缺密码 ${downloadCount(headers, 'X-Cockpit-Missing-Password')} 行，缺 2FA 密钥 ${downloadCount(headers, 'X-Cockpit-Missing-2FA')} 行。`
+    : ''
+   notify(`已开始下载${credentials ? '账号资料' : '邮箱'} TXT，共 ${rows} 行。${missing}`, false, false, 10000)
+  } catch (error) {
    if (visible(session)) {
+    session.needsRefresh = true
     $('emailConsent').checked = false
-    $('emailStatus').textContent = credentials
-     ? '导出失败。请刷新标签列表，并检查本机名册中的资料冲突或格式问题。'
-     : '导出失败。请刷新标签列表，核对数量后重试。'
+    $('emailStatus').textContent = errorText(error, '导出失败。') + '请刷新标签列表，核对数量后重新确认。'
    }
   } finally {
    if (visible(session)) {
@@ -201,13 +246,12 @@ const tagEmailDialog = (() => {
   try {
    const r = await api('emailCleanup', {key, confirm: 'clean-recovered-tag'})
    message = `已核验 ${fmt(r.checked)} 个，已清理 ${fmt(r.cleared)} 个，仍需处理 ${fmt(r.stillRequired)} 个，证据不足 ${fmt(r.unverified)} 个，待处理 ${fmt(r.pending)} 个。请重新运行只读评估以更新快照。`
-  } catch {
-   message = '未能确认清理结果。请核对当前列表，并重新运行只读评估。'
+  } catch (error) {
+   message = errorText(error, '未能确认清理结果。请核对当前列表，并重新运行只读评估。')
   } finally {
    cleanupPending = false
   }
   if (visible(session)) await list(session, message)
-  else notify(message)
  }
 
  async function run(action) {

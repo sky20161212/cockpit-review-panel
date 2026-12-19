@@ -942,6 +942,14 @@ fn recovery_tests(id: &str, config: &Value, config_path: &Path) -> R<()> {
 }
 fn run() -> R<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["capabilities"] {
+        println!(
+            "{}",
+            json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,
+                             "features":["credential_export","metadata"]})
+        );
+        return Ok(());
+    }
     if args == ["--license"] {
         print!("{}", include_str!("../NOTICE.md"));
         return Ok(());
@@ -1148,7 +1156,27 @@ fn execute_plan(plan: &Plan, apply: bool, max: usize, recovery: bool) -> R<()> {
 fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("后台异常，未输出原数据。")));
     if let Err(msg) = run() {
-        eprintln!("{}", msg);
+        if std::env::args().nth(1).as_deref() == Some("export-credentials") {
+            // Export errors are an enum-like protocol. No account text, raw
+            // source error or arbitrary field is included in this response.
+            let code = match msg.as_str() {
+                "账号邮箱或标签已变化" | "账号版本不一致" | "身份不符或只读成员" => {
+                    "selection_stale"
+                }
+                "资料导出不支持此账号类型" => "unsupported_account",
+                "资料字段类型异常"
+                | "资料字段别名冲突"
+                | "账号邮箱格式异常"
+                | "账号邮箱含控制字符"
+                | "既有标签格式异常"
+                | "资料导出请求格式异常"
+                | "资料导出账号标识或数量异常" => "credential_invalid",
+                _ => "adapter_unavailable",
+            };
+            eprintln!("{}", json!({"code":code}));
+        } else {
+            eprintln!("{}", msg);
+        }
         std::process::exit(1)
     }
 }

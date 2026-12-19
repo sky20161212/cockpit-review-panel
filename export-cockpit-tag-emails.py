@@ -37,6 +37,21 @@ INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 class ExportError(Exception):
     """An error safe to present without showing CLI output."""
 
+    CODES = frozenset({
+        "cli_missing", "cli_timeout", "cli_unavailable", "roster_invalid",
+        "adapter_missing", "adapter_timeout", "adapter_unavailable",
+        "adapter_incompatible", "credential_invalid", "credential_conflict",
+        "format_unsupported", "selection_stale", "preview_expired",
+        "selection_invalid", "empty_selection", "write_failed", "export_failed",
+        "unsupported_account",
+    })
+
+    def __init__(self, message, code="export_failed"):
+        if not isinstance(code, str) or code not in self.CODES:
+            code = "export_failed"
+        super().__init__(str(message))
+        self.code = code
+
 
 @dataclass(frozen=True)
 class Account:
@@ -95,24 +110,28 @@ def read_cockpit():
         stats = runpy.run_path(str(Path(__file__).with_name("cockpit-api-service-stats.py")))
         rows = stats["load_accounts"](str(CLI), "codex", timeout=TIMEOUT, background=True, strict=True)
     except subprocess.TimeoutExpired:
-        raise ExportError(f"Cockpit 在 {TIMEOUT} 秒内未返回账号列表，请稍后刷新。") from None
+        raise ExportError(f"Cockpit 在 {TIMEOUT} 秒内未返回账号列表，请稍后刷新。", "cli_timeout") from None
     except FileNotFoundError:
-        raise ExportError("未找到 Cockpit CLI。请先在 Cockpit 设置中安装命令行工具。") from None
+        raise ExportError("未找到 Cockpit CLI。请先在 Cockpit 设置中安装命令行工具。", "cli_missing") from None
     except (subprocess.CalledProcessError, OSError):
-        raise ExportError("Cockpit 无法读取账号列表，请检查 Cockpit 是否运行正常，再点刷新。") from None
+        raise ExportError("Cockpit 无法读取账号列表，请检查 Cockpit 是否运行正常，再点刷新。", "cli_unavailable") from None
     except (ValueError, KeyError):
-        raise ExportError("Cockpit 返回的账号列表格式异常，请检查 Cockpit 版本。") from None
+        raise ExportError("Cockpit 返回的账号列表格式异常，请检查 Cockpit 版本。", "roster_invalid") from None
     return normalize_accounts(rows)
 
 
 def normalize_accounts(rows):
+    if not isinstance(rows, dict):
+        raise ExportError("Cockpit 返回的账号列表格式异常，请检查 Cockpit 版本。", "roster_invalid")
     accounts = []
     for identifier, row in rows.items():
+        if not isinstance(identifier, str) or not isinstance(row, dict):
+            raise ExportError("Cockpit 返回的账号列表格式异常，请检查 Cockpit 版本。", "roster_invalid")
         tags = row.get("tags")
         if tags is None:
             tags = []
         if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
-            raise ExportError("Cockpit 返回的标签格式异常，请刷新后重试。")
+            raise ExportError("Cockpit 返回的标签格式异常，请刷新后重试。", "roster_invalid")
         tags = frozenset(tag for tag in tags if tag.strip())
         plan = row.get("plan")
         if isinstance(plan, str) and plan.strip().upper() == "API_KEY":
@@ -165,13 +184,13 @@ def default_output_dir():
         from pywintypes import com_error
         from win32com.client import Dispatch
     except ImportError:
-        raise ExportError("缺少 Windows 桌面目录组件，请检查 pywin32 依赖。") from None
+        raise ExportError("缺少 Windows 桌面目录组件，请检查 pywin32 依赖。", "cli_unavailable") from None
     try:
         desktop = Dispatch("WScript.Shell").SpecialFolders.Item("Desktop")
     except com_error:
-        raise ExportError("无法读取 Windows 的桌面目录，请检查桌面是否可访问。") from None
+        raise ExportError("无法读取 Windows 的桌面目录，请检查桌面是否可访问。", "cli_unavailable") from None
     if not desktop:
-        raise ExportError("Windows 未返回桌面目录。请检查桌面是否可访问。")
+        raise ExportError("Windows 未返回桌面目录。请检查桌面是否可访问。", "cli_unavailable")
     return Path(desktop) / "Cockpit标签导出"
 
 
@@ -184,19 +203,55 @@ def safe_stem(tag):
 
 def email_bytes(selection):
     if not selection.members:
-        raise ExportError("这个标签下没有账号，或标签已被移除。请重新列出标签。")
+        raise ExportError("这个标签下没有账号，或标签已被移除。请重新列出标签。", "empty_selection")
     if not selection.emails:
-        raise ExportError("所选账号没有可导出的邮箱。")
+        raise ExportError("所选账号没有可导出的邮箱。", "empty_selection")
     return ("\r\n".join(selection.emails) + "\r\n").encode("utf-8")
+
+
+_ADAPTER_ERROR_MESSAGES = {
+    "selection_stale": "标签成员或邮箱已变化，请刷新后重新核对。",
+    "credential_invalid": "所选账号资料无效，请检查 Cockpit 账号记录。",
+    "adapter_unavailable": "账号资料适配器暂不可用，请稍后重试。",
+    "unsupported_account": "所选账号不支持凭据导出，请改选兼容账号。",
+}
+
+
+def _adapter_error_code(stderr):
+    """Read only the adapter's fixed, allowlisted error envelope."""
+    payload = None
+    if isinstance(stderr, str):
+        try:
+            payload = json.loads(stderr)
+        except (TypeError, ValueError):
+            decoder = json.JSONDecoder()
+            for start in (match.start() for match in re.finditer(r"\{", stderr)):
+                try:
+                    candidate, _ = decoder.raw_decode(stderr[start:])
+                except ValueError:
+                    continue
+                if isinstance(candidate, dict) and isinstance(candidate.get("code"), str):
+                    payload = candidate
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if isinstance(code, str) and code in _ADAPTER_ERROR_MESSAGES:
+        return code
+    return "adapter_unavailable"
+
+
+def _adapter_error_message(code):
+    return _ADAPTER_ERROR_MESSAGES.get(
+        code,
+        "账号资料读取未完成，请检查 Cockpit 和适配器版本后重试。",
+    )
 
 
 def read_credentials(selection):
     """Explicit export only: selected account fields travel over anonymous pipes."""
     members = [a for a in selection.members if a.email is not None and not a.exclusion]
     if not members or len(members) > 10000:
-        raise ExportError("请选择 1 至 10000 个有效邮箱账号。")
+        raise ExportError("请选择 1 至 10000 个有效邮箱账号。", "selection_invalid")
     if not BACKEND.is_file():
-        raise ExportError("未找到账号资料适配器，请使用新版单 EXE 或重新构建 native。")
+        raise ExportError("未找到账号资料适配器，请使用新版单 EXE 或重新构建 native。", "adapter_missing")
     request = [dict(id=a.identifier, email=a.email, tags=sorted(a.tags)) for a in members]
     try:
         response = subprocess.run(
@@ -206,48 +261,53 @@ def read_credentials(selection):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if response.returncode:
-            raise ExportError("未能读取所选账号资料，请刷新标签并检查 Cockpit 账号记录或适配器版本。")
+            code = _adapter_error_code(response.stderr)
+            raise ExportError(_adapter_error_message(code), code)
         result = json.loads(response.stdout)
         if not isinstance(result, dict) or set(result) != {"rows"} or not isinstance(result["rows"], list):
-            raise ExportError("账号资料返回格式异常，已停止导出。")
+            raise ExportError("账号资料返回格式异常，已停止导出。", "adapter_incompatible")
         return result["rows"]
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raise ExportError("账号资料读取未完成，已停止导出。请检查 Cockpit 和适配器版本后重试。") from None
+    except subprocess.TimeoutExpired:
+        raise ExportError("账号资料读取超时，请稍后重试。", "adapter_timeout") from None
+    except (OSError, subprocess.SubprocessError):
+        raise ExportError("账号资料读取未完成，请检查 Cockpit 和适配器版本后重试。", "adapter_unavailable") from None
+    except ValueError:
+        raise ExportError("账号资料返回格式异常，已停止导出。", "adapter_incompatible") from None
 
 
 def credential_bytes(selection, rows):
     """Validate the complete batch before rendering. Never repair or guess a secret."""
     wanted = {a.identifier: a for a in selection.members if a.email is not None and not a.exclusion}
     if not wanted or not isinstance(rows, list) or len(rows) != len(wanted):
-        raise ExportError("账号资料数量不匹配，请刷新标签后重试。")
+        raise ExportError("账号资料数量不匹配，请刷新标签后重试。", "credential_invalid")
     seen, unique = set(), {}
     spellings = {email.casefold(): email for email in selection.emails}
     for row in rows:
         if not isinstance(row, dict) or set(row) != {"id", "email", "account_password", "two_factor_secret"}:
-            raise ExportError("账号资料返回字段异常，已停止导出。")
+            raise ExportError("账号资料返回字段异常，已停止导出。", "credential_invalid")
         identifier, email = row["id"], row["email"]
         if (not isinstance(identifier, str) or identifier not in wanted or identifier in seen
                 or not isinstance(email, str) or email.casefold() != wanted[identifier].email.casefold()):
-            raise ExportError("账号资料与所选邮箱不匹配，请刷新标签后重试。")
+            raise ExportError("账号资料与所选邮箱不匹配，请刷新标签后重试。", "credential_invalid")
         seen.add(identifier)
         fields = [spellings[email.casefold()], row["account_password"], row["two_factor_secret"]]
         fields = ["" if field is None else field for field in fields]
         if any(not isinstance(field, str) for field in fields):
-            raise ExportError("账号资料字段类型异常，已停止导出。")
+            raise ExportError("账号资料字段类型异常，已停止导出。", "credential_invalid")
         if any("----" in field or any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in field)
                for field in fields):
-            raise ExportError("资料含换行、控制字符或四个连续连字符，无法无歧义导出；请先在 Cockpit 核对。")
+            raise ExportError("资料含换行、控制字符或四个连续连字符，无法无歧义导出；请先在 Cockpit 核对。", "format_unsupported")
         if any(field.endswith("-") for field in fields[:2]):
-            raise ExportError("邮箱或密码末尾的连字符会与分隔符合并，无法无歧义导出；请使用 Cockpit 原生导出格式。")
+            raise ExportError("邮箱或密码末尾的连字符会与分隔符合并，无法无歧义导出；请使用 Cockpit 原生导出格式。", "format_unsupported")
         key = email.casefold()
         if key in unique and unique[key][1:] != fields[1:]:
-            raise ExportError("同一邮箱的密码或 2FA 资料不一致，已停止导出；请先在 Cockpit 核对重复账号。")
+            raise ExportError("同一邮箱的密码或 2FA 资料不一致，已停止导出；请先在 Cockpit 核对重复账号。", "credential_conflict")
         unique.setdefault(key, fields)
     ordered = [unique[key] for key in sorted(unique)]
     try:
         contents = ("\r\n".join("----".join(row) for row in ordered) + "\r\n").encode("utf-8")
     except UnicodeError:
-        raise ExportError("账号资料含无效文本，已停止导出。") from None
+        raise ExportError("账号资料含无效文本，已停止导出。", "credential_invalid") from None
     return CredentialExport(contents, sum(not row[1] for row in ordered),
                             sum(not row[2] for row in ordered), len(ordered))
 
@@ -256,7 +316,7 @@ def export_credentials(selection, tag):
     result = credential_bytes(selection, read_credentials(selection))
     current = select(read_cockpit(), tag)
     if EmailSession.fingerprint(current) != EmailSession.fingerprint(selection):
-        raise ExportError("读取期间标签成员或邮箱已变化，请刷新后重新核对。")
+        raise ExportError("读取期间标签成员或邮箱已变化，请刷新后重新核对。", "selection_stale")
     return result
 
 
@@ -294,7 +354,7 @@ def write_txt(output_dir, tag, contents, credentials=False):
         finally:
             staged.unlink(missing_ok=True)
     except OSError:
-        raise ExportError("无法写入所选目录。请选择可写目录并重试。") from None
+        raise ExportError("无法写入所选目录。请选择可写目录并重试。", "write_failed") from None
 
 
 def refresh_and_export(read, tag, before, output_dir, cancelled):
@@ -312,6 +372,8 @@ class EmailSession:
 
     def __init__(self):
         self.previews = {}
+        self.choice_ids = {}
+        self._retired_choice_ids = set()
 
     @staticmethod
     def fingerprint(pick):
@@ -326,13 +388,24 @@ class EmailSession:
         for account in accounts:
             for tag in account.tags or (None,):
                 groups.setdefault(tag, []).append(account)
+        current_tags = {tag for tag, _ in list_tags(accounts)}
+        for tag in tuple(self.choice_ids):
+            if tag not in current_tags:
+                self._retired_choice_ids.add(self.choice_ids.pop(tag))
         items = []
         for tag, count in list_tags(accounts):
             picked = select(groups[tag], tag)
             key = secrets.token_hex(32)
+            choice_id = self.choice_ids.get(tag)
+            if choice_id is None:
+                while True:
+                    choice_id = secrets.token_urlsafe(18)
+                    if choice_id not in self._retired_choice_ids and choice_id not in self.choice_ids.values():
+                        break
+                self.choice_ids[tag] = choice_id
             self.previews[key] = (tag, expires, self.fingerprint(picked))
             items.append(dict(
-                key=key, label=label_text(tag), members=count, emails=len(picked.emails),
+                key=key, choiceId=choice_id, label=label_text(tag), members=count, emails=len(picked.emails),
                 apiKeys=picked.api_key_count, invalid=picked.invalid_count,
                 duplicates=picked.duplicate_count,
                 cleanup=tag in CLEANUP_TAGS and count > 0 and not picked.api_key_count,
@@ -341,14 +414,14 @@ class EmailSession:
 
     def resolve(self, key):
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
-            raise ExportError("请选择一个有效标签。")
+            raise ExportError("请选择一个有效标签。", "selection_invalid")
         preview = self.previews.pop(key, None)
         if not preview or time.monotonic() >= preview[1]:
-            raise ExportError("标签预览已失效，请刷新后重新选择。")
+            raise ExportError("标签预览已失效，请刷新后重新选择。", "preview_expired")
         tag, expires, signature = preview
         pick = select(read_cockpit(), tag)
         if time.monotonic() >= expires or self.fingerprint(pick) != signature:
-            raise ExportError("标签成员或邮箱已变化，请刷新后重新核对。")
+            raise ExportError("标签成员或邮箱已变化，请刷新后重新核对。", "selection_stale")
         return tag, pick
 
 
@@ -382,7 +455,15 @@ def self_test():
     check.assertEqual(safe_stem("CON/.."), "CON_")
     check.assertIsNone(valid_email("oops@example.invalid\nmail@example.invalid"))
     check.assertEqual(valid_email("plus-tag+next.test@example.invalid"), "plus-tag+next.test@example.invalid")
-    check.assertRaises(ExportError, normalize_accounts, {"bad": {"tags": "not a list"}})
+    with check.assertRaises(ExportError) as caught:
+        normalize_accounts({"bad": {"tags": "not a list"}})
+    check.assertEqual(caught.exception.code, "roster_invalid")
+    with check.assertRaises(ExportError) as caught:
+        normalize_accounts([])
+    check.assertEqual(caught.exception.code, "roster_invalid")
+    check.assertEqual(ExportError("hidden", ["bad"]).code, "export_failed")
+    check.assertEqual(_adapter_error_code('noise {"code":"unsupported_account","message":"secret"}'), "unsupported_account")
+    check.assertEqual(_adapter_error_code('{"code": ["bad"]}'), "adapter_unavailable")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         timestamp = datetime.now()
@@ -405,8 +486,9 @@ def self_test():
         check.assertEqual(len(list(root.glob("*.txt"))), 2)
         check.assertRaises(ExportError, write_emails, first, "暂缓使用", pick)
     with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("raw-output", 15)):
-        with check.assertRaisesRegex(ExportError, "15 秒"):
+        with check.assertRaisesRegex(ExportError, "15 秒") as caught:
             read_cockpit()
+        check.assertEqual(caught.exception.code, "cli_timeout")
     with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "command", "private")):
         with check.assertRaisesRegex(ExportError, "^((?!private).)*$"):
             read_cockpit()
@@ -416,10 +498,25 @@ def self_test():
     preview = EmailSession()
     first = preview.list_items(accounts)
     check.assertNotIn("@example.invalid", json.dumps(first).lower())
-    key = next(item["key"] for item in first["items"] if item["label"] == "暂缓使用")
+    ids = {item["label"]: item["choiceId"] for item in first["items"]}
+    removed_label = next(item["label"] for item in first["items"] if "CON" in item["label"])
+    refreshed = preview.list_items(accounts)
+    check.assertEqual(ids, {item["label"]: item["choiceId"] for item in refreshed["items"]})
+    disappearing = preview.list_items(accounts[:-1])
+    check.assertNotIn(ids[removed_label], {item["choiceId"] for item in disappearing["items"]})
+    reappeared = preview.list_items(accounts)
+    check.assertNotEqual(
+        ids[removed_label],
+        next(item["choiceId"] for item in reappeared["items"] if item["label"] == removed_label),
+    )
+    other_session = EmailSession().list_items(accounts)
+    check.assertNotEqual(first["items"][0]["choiceId"], other_session["items"][0]["choiceId"])
+    key = next(item["key"] for item in reappeared["items"] if item["label"] == "暂缓使用")
     with patch(f"{__name__}.read_cockpit", return_value=accounts):
         check.assertEqual(preview.resolve(key), ("暂缓使用", pick))
-        check.assertRaises(ExportError, preview.resolve, key)
+        with check.assertRaises(ExportError) as caught:
+            preview.resolve(key)
+        check.assertEqual(caught.exception.code, "preview_expired")
     key = preview.list_items(accounts)["items"][-1]["key"]
     with patch(f"{__name__}.read_cockpit", return_value=()):
         check.assertRaises(ExportError, preview.resolve, key)

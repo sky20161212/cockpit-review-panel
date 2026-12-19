@@ -25,6 +25,7 @@ HIST = HOME / "history"
 TZ = dt.timezone(dt.timedelta(hours=8))
 CLI = _RUNTIME["CLI"]
 BACKEND = _RUNTIME["BACKEND"]
+APP_VERSION = _RUNTIME["APP_VERSION"]
 WRITES_ENABLED = False
 MODEL = "gpt-6.3-astra"
 EFFORT = "xhigh"
@@ -50,7 +51,9 @@ BUSY = Lock()
 
 
 class Problem(Exception):
-    pass
+    def __init__(self, message, code="operation_failed"):
+        super().__init__(message)
+        self.code = code
 
 
 def need(test, msg):
@@ -166,6 +169,45 @@ def loadmod(name):
     return run_path(str(ROOT / (name + ".py")))
 
 
+def runtime_status():
+    """Explicit, bounded health check. Never request account records or return raw diagnostics."""
+    def probe(path, args):
+        if not path.is_file():
+            return "missing", None
+        try:
+            reply = sp.run([str(path), *args], capture_output=True, encoding="utf-8-sig",
+                           errors="strict", timeout=5, creationflags=CFLAGS)
+            if reply.returncode:
+                return "unavailable", None
+            value = json.loads(reply.stdout)
+            return ("ok", value) if isinstance(value, dict) else ("invalid", None)
+        except sp.TimeoutExpired:
+            return "timeout", None
+        except (UnicodeError, ValueError):
+            return "invalid", None
+        except (OSError, sp.SubprocessError):
+            return "unavailable", None
+
+    cli_state, cli = probe(CLI, ["doctor", "--json"])
+    if cli_state == "ok":
+        cli_state = ("connected" if cli["connected"] else "disconnected") if type(cli.get("connected")) is bool else "invalid"
+    adapter_state, adapter = probe(BACKEND, ["capabilities"])
+    version = None
+    if adapter_state == "ok":
+        value = adapter.get("version")
+        if isinstance(value, str) and re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}", value):
+            version = value
+        features = adapter.get("features")
+        supported = (type(adapter.get("protocol")) is int and adapter["protocol"] == 1
+                     and isinstance(features, list) and all(isinstance(f, str) for f in features)
+                     and {"credential_export", "metadata"}.issubset(features) and version is not None)
+        adapter_state = "ready" if supported else "incompatible"
+    elif adapter_state == "invalid":
+        adapter_state = "incompatible"
+    return dict(appVersion=APP_VERSION, cli=dict(state=cli_state),
+                adapter=dict(state=adapter_state, version=version))
+
+
 def roster():
     return loadmod("backup-cockpit-members")["capture"](str(CLI), DB.with_name("codex_local_access.json"))
 
@@ -200,7 +242,8 @@ def choose(k=None):
 def exclusive():
     import msvcrt
 
-    need(BUSY.acquire(False), "另一项操作正在运行。")
+    if not BUSY.acquire(False):
+        raise Problem("另一项操作正在运行。", "busy")
     try:
         HOME.mkdir(exist_ok=True, parents=True)
         with (HOME / "operation.lock").open("a+b") as fp:
@@ -208,7 +251,7 @@ def exclusive():
             try:
                 msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
-                raise Problem("另一窗口正在运行，请稍后重试。")
+                raise Problem("另一窗口正在运行，请稍后重试。", "busy")
             try:
                 yield
             finally:
@@ -1166,7 +1209,8 @@ def html_page(data=None):
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
     )
-    return page.replace("/*STYLE*/", css).replace("/*APP*/", js).replace("/*INITIAL*/", initial)
+    return (page.replace("/*STYLE*/", css).replace("/*APP*/", js)
+            .replace("/*INITIAL*/", initial).replace("/*APP_VERSION*/", APP_VERSION))
 
 
 def offline_file(path):
@@ -1185,7 +1229,8 @@ def email_action(exporter, session, args):
     }
     if act == "emailCleanup":
         require_write()
-    need(args.get("confirm") == required[act], "请先确认本次操作。")
+    if args.get("confirm") != required[act]:
+        raise Problem("请先确认本次操作。", "confirmation_required")
     with exclusive():
         try:
             if act == "emailTags":
@@ -1196,7 +1241,7 @@ def email_action(exporter, session, args):
             if act == "emailCredentialsTxt":
                 return exporter["export_credentials"](picked, tag)
         except exporter["ExportError"] as exc:
-            raise Problem(str(exc)) from None
+            raise Problem(str(exc), exc.code) from None
         need(act == "emailCleanup" and tag in exporter["CLEANUP_TAGS"]
              and picked.members and not picked.api_key_count, "此标签不支持单独清理。")
         # A change invalidates all the other previews, including overlapping groups.
@@ -1296,7 +1341,7 @@ def serve(auto_open, open_tag_emails=False):
         def log_message(self, *args):
             pass
 
-        def send(self, code, body, mime="application/json; charset=utf-8", attachment=False, counts=None):
+        def send(self, code, body, mime="application/json; charset=utf-8", attachment=False, counts=None, total=None):
             if isinstance(body, dict):
                 body = json.dumps(body, ensure_ascii=False)
             if isinstance(body, str):
@@ -1320,6 +1365,8 @@ def serve(auto_open, open_tag_emails=False):
             if counts is not None:
                 self.send_header("X-Cockpit-Missing-Password", str(counts.missing_password))
                 self.send_header("X-Cockpit-Missing-2FA", str(counts.missing_2fa))
+            if total is not None:
+                self.send_header("X-Cockpit-Export-Count", str(total))
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -1341,7 +1388,7 @@ def serve(auto_open, open_tag_emails=False):
                 or self.headers.get_content_type() != "application/json"
                 or not secrets.compare_digest(self.headers.get("X-Panel", "").encode(), secret.encode())
             ):
-                return self.send(403, {"error": "会话无效，请重新打开桌面快捷方式。"})
+                return self.send(403, {"error": "会话无效，请重新打开桌面快捷方式。", "code": "session_invalid"})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
                 need(0 < n <= 262144, "请求格式不正确。")
@@ -1352,13 +1399,20 @@ def serve(auto_open, open_tag_emails=False):
                 if act == "load":
                     payload = packet(args.get("id"), local=args.get("identities") == "local-view")
                     payload["openTagEmails"] = open_tag_emails
+                    payload["appVersion"] = APP_VERSION
                     return self.send(200, payload)
+                if act == "runtimeStatus":
+                    with exclusive():
+                        result = runtime_status()
+                    return self.send(200, result)
                 if act in ("emailTags", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
                     result = email_action(exporter, email_session, args)
                     if act == "emailTxt":
-                        return self.send(200, result, "text/plain; charset=utf-8", True)
+                        return self.send(200, result, "text/plain; charset=utf-8",
+                                         "cockpit-emails-" + stamp() + ".txt", total=result.count(b"\r\n"))
                     if act == "emailCredentialsTxt":
-                        return self.send(200, result.contents, "text/plain; charset=utf-8", "cockpit-accounts.txt", result)
+                        return self.send(200, result.contents, "text/plain; charset=utf-8",
+                                         "cockpit-accounts-" + stamp() + ".txt", result, result.count)
                     return self.send(200, result)
                 if act == "scheduleStatus":
                     return self.send(200, safe_status())
@@ -1420,7 +1474,7 @@ def serve(auto_open, open_tag_emails=False):
                     return self.send(200, {"accepted": True})
                 raise Problem("未知操作。")
             except Problem as e:
-                return self.send(400, {"error": str(e)})
+                return self.send(400, {"error": str(e), "code": e.code})
             except Exception:
                 return self.send(400, {"error": "未能读取本机记录。"})
 

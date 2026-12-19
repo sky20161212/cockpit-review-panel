@@ -65,6 +65,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./native/target/release/cockpit-tag-review.exe selftest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path native/Cargo.toml --features test-fixtures --bin cockpit-test-fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/collect-cockpit-native-licenses.ps1 -Manifest native/Cargo.lock -Output native/THIRD_PARTY_LICENSES.txt
       - name: Build Windows x64 executable
         shell: pwsh
@@ -74,7 +76,7 @@ jobs:
           ./launcher/build.ps1 -Archive "$env:RUNNER_TEMP/payload.zip" -OutputDir dist
       - name: Run delivered EXE and validate offline HTML
         shell: pwsh
-        run: python -X utf8 -B scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe
+        run: python -X utf8 -B scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe --fixture-writer native/target/release/cockpit-test-fixture.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-release
