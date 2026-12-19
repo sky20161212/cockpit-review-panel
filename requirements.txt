@@ -1,0 +1,6 @@
+# Windows runtime dependencies
+pywin32>=311,<313
+lxml>=5.0,<7
+
+# Optional browser acceptance tests
+playwright>=1.45,<2

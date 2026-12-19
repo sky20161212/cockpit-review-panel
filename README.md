@@ -1,0 +1,180 @@
+<div align="center">
+
+# Cockpit 账号自动评估面板
+
+**从本机 Cockpit 日志看清哪些账号近期稳定、哪些需要复测，以及每条标签建议的依据。**
+
+[![面板许可](https://img.shields.io/badge/panel-MIT-3b82f6?style=flat-square)](LICENSE)
+[![适配器许可](https://img.shields.io/badge/adapter-CC_BY--NC--SA_4.0-f59e0b?style=flat-square)](native/NOTICE.md)
+[![CI](https://github.com/sky20161212/cockpit-review-panel/actions/workflows/ci.yml/badge.svg)](https://github.com/sky20161212/cockpit-review-panel/actions/workflows/ci.yml)
+[![GitHub 云端构建](https://github.com/sky20161212/cockpit-review-panel/actions/workflows/release.yml/badge.svg)](https://github.com/sky20161212/cockpit-review-panel/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/sky20161212/cockpit-review-panel?style=flat-square)](https://github.com/sky20161212/cockpit-review-panel/releases/latest)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0ea5e9?style=flat-square)](#环境要求)
+
+5 小时同档首发 · 24 小时可靠性分级 · 7 天趋势 · 默认匿名只读 · Windows 单 EXE
+
+[下载最新版](https://github.com/sky20161212/cockpit-review-panel/releases/latest/download/cockpit-review-panel-windows-x64.exe) · [核心功能](#核心功能) · [评估方案](#评估方案) · [快速开始](#快速开始) · [使用说明](#使用说明) · [常见问题](#常见问题)
+
+</div>
+
+---
+
+> ### 🚀 小白两步上手
+>
+> 1. 从 [Releases](https://github.com/sky20161212/cockpit-review-panel/releases/latest) 下载 **[cockpit-review-panel-windows-x64.exe](https://github.com/sky20161212/cockpit-review-panel/releases/latest/download/cockpit-review-panel-windows-x64.exe)**。只需一个文件，无需安装 Python 或 Rust。
+> 2. 已在本机使用 Cockpit Tools 的用户，双击后在浏览器点 **只读评估**。没有本机数据也能用 PowerShell 运行 `.\cockpit-review-panel-windows-x64.exe --demo`，查看 8 个虚构账号的交互报告。
+
+真实评估需要当前 Windows 用户的 Cockpit Tools、CLI 和 Codex API 服务日志。EXE 内含独立的原生适配器，适用 [CC BY-NC-SA 4.0 非商业许可](native/NOTICE.md)。原创面板采用 [MIT](LICENSE)。
+
+![合成数据演示，展示请求趋势、风险提醒、额度及账号明细](docs/images/overview.png)
+
+## 核心功能
+
+| 页面 | 可以核对什么 |
+| --- | --- |
+| 总览、账号 | 24 小时请求结果、失败数、满载尝试、最近 7 天趋势和逐户明细 |
+| 模型诊断 | 按模型和推理档位对比，区分首发账号与最后完成请求的账号 |
+| 授权、空间 | 授权异常、恢复证据、到期时间和不同订阅空间的请求表现 |
+| 标签 | 对照当前标签和建议，查看判断依据、选中预览、确认写入、回读和可用的回滚记录 |
+| 调度 | 核对服务池、暂停状态、五小时和周额度、配置下限及闲置账号 |
+| 历史、设置 | 对比快照、调整分级阈值、设置定时评估与匿名提醒 |
+| 导出 | 按范围生成 Excel，默认隐藏身份。源码版也可从已有快照生成离线 HTML |
+
+## 评估方案
+
+假设请求先发给 A，遇到满载后由 B 成功完成。**近 5 小时**的同档首发统计给 A 记一次首发和一次首次满载，**近 24 小时**的最终统计给 B 记一次成功。两个视角能解释为什么总体成功率高，某些账号却经常遇到满载。
+
+固定对照档为 `gpt-6.3-astra / xhigh`。面板按顺序判断 **暂缓使用 → 优先复测 → 待评估 → 正常使用 → 观察使用**。风险规则先于样本量判断。例如，同档 40 次失败 2 次达到默认 5% 复测线，即使不足 50 次也会建议复测。其他模型仍有独立统计。
+
+授权异常单独处理。首发诊断有缺口且可能改变分级时，面板保留统计并锁定标签提交。五小时余额按配置下限与 20% 中较高者初筛，仅提示差额。面板不自动修改额度下限、路由或服务成员。
+
+[查看完整算法、默认阈值、五个手算示例和源码对应表 →](docs/METHOD.md)
+
+## 整体架构
+
+```text
+Cockpit CLI + 本机 SQLite 日志 + 原生适配器
+                    ↓
+       请求归属、额度与授权状态核对
+                    ↓
+        分级建议 → 本地历史与匿名视图
+                    ├── 浏览器面板、离线报告、Excel
+                    └── 显式开启写入 → 确认 → 逐项写入并回读
+```
+
+## 环境要求
+
+| 使用场景 | 需要准备 |
+| --- | --- |
+| 查看合成演示 | Windows 10/11 x64、现代浏览器、Release 单 EXE |
+| 评估本机账号 | [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) 及其 CLI，已生成本机 Codex API 服务日志。适配器按 1.6.x 的数据格式实现 |
+| 导出 Excel | 当前用户可启动的桌面版 Microsoft Excel |
+| 从源码运行 | Windows x64、Python 3.10+ 和下列依赖。真实评估还需构建 [Rust 适配器](docs/NATIVE.md) |
+
+## 快速开始
+
+### 方式 A · Windows 单 EXE
+
+双击后自动打开本机面板。首次启动会在 `%LOCALAPPDATA%\CockpitReviewPanel\runtime\` 展开运行环境，后续启动会核验缓存。升级前如有定时任务，请先在旧版的“设置”里关闭，再用新版重新配置。
+
+在下载目录打开 PowerShell，按需要选择一条命令。
+
+```powershell
+# 无需 Cockpit，直接打开合成数据演示
+.\cockpit-review-panel-windows-x64.exe --demo
+
+# 将演示另存为一个新文件
+.\cockpit-review-panel-windows-x64.exe --demo --output ".\示例报告.html"
+
+# 自检结束后打印退出码，0 表示通过
+(Start-Process .\cockpit-review-panel-windows-x64.exe -ArgumentList '--self-test' -Wait -PassThru).ExitCode
+```
+
+### 方式 B · Python 源码
+
+```powershell
+git clone https://github.com/sky20161212/cockpit-review-panel.git
+cd cockpit-review-panel
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe cockpit-review-panel.py demo
+```
+
+准备好 [Rust MSVC 工具链和 Windows SDK](docs/NATIVE.md) 后，在同一目录运行以下命令即可评估真实数据。
+
+```powershell
+cargo build --release --locked --manifest-path native/Cargo.toml
+.\.venv\Scripts\python.exe cockpit-review-panel.py serve
+```
+
+## 使用说明
+
+1. 点 **只读评估**，先看总览的异常提醒，再到“账号”或“模型诊断”核对分母和时间窗。
+2. 到“标签”查看变更原因。需要更新时，用下方命令打开允许写入的会话。勾选提交只处理选中项，**评估并同步标签** 会重新核验全部订阅账号，需另行确认。
+3. 在“设置”可启用每 1、3、6、12 或 24 小时的评估。后台同步默认关闭，必须另行勾选并确认。**已确认的同步任务在关闭浏览器后仍会执行**，可在设置页停用。
+
+```powershell
+.\cockpit-review-panel-windows-x64.exe --allow-write
+```
+
+手动写入权限仅限本次进程。授权恢复证据不足时，全量同步可能通过 Cockpit 刷新额度。程序保留自定义标签和“需要重新导入”。批量变更按账号逐一完成，遇到冲突时请先只读复核，部分变更无法自动回滚。
+
+## 常见问题
+
+**为什么运行后没有账号？**
+
+首次打开请先点“只读评估”。确认同一 Windows 用户已启用 Cockpit 的 Codex API 服务且产生了请求日志。在 Cockpit 设置中安装 CLI，或将环境变量 `COCKPIT_CLI` 指向可信 CLI 的绝对路径后重启面板。
+
+**为什么出现很多“待评估”？**
+
+默认要求 24 小时内至少 50 次固定同档请求才能进入常规正常或观察分级。使用其他模型时，可在“模型诊断”查看对应分档。建议同时核对日志覆盖与授权状态。
+
+**为什么无法提交标签？**
+
+检查右上角是否仍显示“本机只读”。历史记录、超过 15 分钟的预览、影响分级的首发缺口或已变化的账号状态均可能限制写入。重新只读评估后再核对提示。
+
+**如何校验下载？**
+
+从同一 [Release](https://github.com/sky20161212/cockpit-review-panel/releases/latest) 取得 `SHA256SUMS.txt`，将其中的值与 `(Get-FileHash .\cockpit-review-panel-windows-x64.exe -Algorithm SHA256).Hash` 对照。
+
+## 安全与隐私
+
+- 服务仅监听 `127.0.0.1` 的随机端口。API 会校验来源、Host 和会话令牌。请勿分享带有会话片段的完整地址。
+- 只读指不修改 Cockpit 账号及服务配置。评估仍会在 `%LOCALAPPDATA%\CockpitReviewPanel\data\` 保存历史，主要身份快照受当前 Windows 用户的 DPAPI 保护。跨进程临时文件可能含明文标识，异常退出时可能残留。
+- 页面默认匿名，显示身份和带身份导出需分别确认。请勿公开本机数据目录、原始日志、名册、带身份报表或真实账号截图。反馈问题时优先使用合成演示。
+
+## 目录结构
+
+```text
+cockpit-review-panel/
+├── cockpit-review-panel.py         # 本机服务、评估和导出入口
+├── cockpit_review_panel/           # 浏览器界面、指标、隐私、调度、标签操作
+├── cockpit-service-reliability.py  # 请求归属与首发诊断
+├── plan-cockpit-member-labels.py   # 分级、预检和变更计划
+├── demo-cockpit-review.py          # 合成数据与离线报告
+├── tests/                          # 隔离测试
+├── native/                         # 独立的 Rust 标签适配器
+├── launcher/                       # Windows 图形启动器
+├── scripts/                        # 打包、依赖许可和 EXE 验收
+└── .github/workflows/              # 云端测试与发布
+```
+
+## 开发与测试
+
+在装好依赖的 Python 环境中运行以下命令。合成测试无需真实账号。根目录的 `test-cockpit-review-panel.py` 用于已有真实快照的本机验收，单独运行。
+
+```powershell
+python -m unittest discover -s tests -v
+python cockpit-review-panel.py self-test
+cargo fmt --check --manifest-path native/Cargo.toml
+```
+
+推送版本标签后，GitHub Actions 在 Windows 上构建 EXE，用隔离用户目录测试启动、读写开关和离线报告，校验文件摘要后创建 Release。[本地复现与发布流程](docs/BUILD.md)
+
+## 第三方组件与许可
+
+原创面板和启动器采用 [MIT](LICENSE)。独立原生适配器使用 jlcodes99 及贡献者的 Cockpit Tools v1.6.1 存储模块，采用 [CC BY-NC-SA 4.0](native/NOTICE.md)。分发的单 EXE 包含该组件，使用或再分发时须遵守其署名、非商业与相同方式共享条款。其他组件适用各自的许可证，详见 [适配器说明](docs/NATIVE.md) 和 [依赖声明](native/THIRD_PARTY_LICENSES.txt)。
+
+## 免责声明
+
+仅用于自己拥有或获授权管理的账号。评级描述本机已记录的请求表现，不能保证未来可用性或确定故障原因。请在写入前核对变更范围并遵守相关服务条款。

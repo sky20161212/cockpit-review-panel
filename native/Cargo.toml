@@ -1,0 +1,31 @@
+[package]
+name = "cockpit-tag-review"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "CC-BY-NC-SA-4.0"
+
+[[bin]]
+name = "cockpit-tag-review"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["float_roundtrip"] }
+aes-gcm = "=0.10.3"
+fs2 = "=0.4.3"
+sha2 = "=0.10.9"
+rand = "=0.8.5"
+base64 = "=0.22.1"
+chrono = "=0.4.44"
+uuid = { version = "=1.23.1", features = ["v4"] }
+ring = "=0.17.14"
+
+[build-dependencies]
+ring = "=0.17.14"
+sha2 = "=0.10.9"
+
+[profile.dev]
+debug=0
+incremental=false

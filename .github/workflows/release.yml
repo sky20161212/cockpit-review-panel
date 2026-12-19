@@ -1,0 +1,113 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, for example v2.0.0'
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.identity.outputs.commit }}
+    steps:
+      - name: Validate requested release tag
+        id: tag
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:REQUESTED_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
+          "tag=$env:REQUESTED_TAG" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Record tagged checkout
+        id: identity
+        shell: pwsh
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify checkout' }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install verified Windows test dependencies
+        shell: pwsh
+        run: |
+          python -m pip --isolated install --only-binary=:all: --no-deps --require-hashes -r scripts/windows-test-requirements.txt
+      - name: Run synthetic regression tests
+        shell: pwsh
+        run: |
+          python -X utf8 -B -c "import unittest,sys; suite=unittest.defaultTestLoader.discover('tests',pattern='test*.py'); assert suite.countTestCases()>0, 'No synthetic tests found'; sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -X utf8 -B cockpit-review-panel.py self-test
+      - name: Build and exercise the independent native adapter
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./native/target/release/cockpit-tag-review.exe selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/collect-cockpit-native-licenses.ps1 -Manifest native/Cargo.lock -Output native/THIRD_PARTY_LICENSES.txt
+      - name: Build Windows x64 executable
+        shell: pwsh
+        run: |
+          python scripts/build-cockpit-panel-payload.py --repo . --native native/target/release/cockpit-tag-review.exe --output "$env:RUNNER_TEMP/payload.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./launcher/build.ps1 -Archive "$env:RUNNER_TEMP/payload.zip" -OutputDir dist
+      - name: Run delivered EXE and validate offline HTML
+        shell: pwsh
+        run: python -X utf8 -B scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+          path: |
+            dist/cockpit-review-panel-windows-x64.exe
+            dist/SHA256SUMS.txt
+            docs/RELEASE.md
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release
+          path: delivery
+      - name: Check tag, verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+        working-directory: delivery
+        run: |
+          set -euo pipefail
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          test "$tag_commit" = "$EXPECTED_COMMIT"
+          (cd dist && sha256sum --strict --check SHA256SUMS.txt)
+          gh release create "$RELEASE_TAG" --verify-tag --title "Cockpit 账号评估 $RELEASE_TAG" \
+            --notes-file docs/RELEASE.md dist/cockpit-review-panel-windows-x64.exe dist/SHA256SUMS.txt
