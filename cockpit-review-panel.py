@@ -51,9 +51,11 @@ BUSY = Lock()
 
 
 class Problem(Exception):
-    def __init__(self, message, code="operation_failed"):
+    def __init__(self, message, code="operation_failed", *, stage="", stats=None):
         super().__init__(message)
         self.code = code
+        self.stage = stage
+        self.stats = stats or {}
 
 
 def need(test, msg):
@@ -386,6 +388,23 @@ def safe_status():
         )
 
 
+def configure_schedule_request(args):
+    need(args.get("confirm") == "set-reviewed-schedule"
+         and type(args.get("hours")) is int and args["hours"] in (0, 1, 3, 6, 12, 24)
+         and type(args.get("notify")) is bool and "syncLabels" in args
+         and (args["syncLabels"] is None or type(args["syncLabels"]) is bool),
+         "未确认定时评估选项。")
+    sync = args["syncLabels"]
+    if sync is True:
+        require_write()
+        need(args.get("confirmLabels") == "sync-all-reviewed-labels", "未确认定时更新管理标签。")
+    need(args["hours"] != 0 or sync is False, "关闭定时评估时请明确停用同步。")
+    saved = addon("schedule")["configure"](globals(), args["hours"], args["notify"], sync)
+    need(saved["available"] and not saved["error"] and saved["hours"] == args["hours"]
+         and (sync is None or saved["syncLabels"] is sync), "计划回读不一致，请重新打开设置核对。")
+    return saved
+
+
 def saved_note(rules):
     return hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
 
@@ -562,6 +581,22 @@ def export_subset(p, keys, scope, local=False):
         return xlsx(dest, sanitized=True, local=local)
 
 
+def recovery_counts(stats):
+    """Only anonymous, verified counts cross the scheduler boundary."""
+    return {target: stats[source] for source, target in (
+        ("checked", "reauthChecked"), ("cleared", "reauthCleared"),
+        ("unverified", "reauthUnverified"), ("pending", "reauthPending"),
+    ) if type(stats.get(source)) is int and stats[source] >= 0}
+
+
+def operation_error(exc, stage, stats=None, message="本轮核验未完成，请核对当前状态。"):
+    counts = dict(stats or {})
+    counts.update(getattr(exc, "stats", None) or {})
+    return Problem(str(exc) if isinstance(exc, Problem) else message,
+                   getattr(exc, "code", "operation_failed"),
+                   stage=getattr(exc, "stage", "") or stage, stats=counts)
+
+
 def check_recovery(progress, origin):
     """Only explicit full-sync entry points call this while holding exclusive()."""
     require_write()
@@ -574,14 +609,55 @@ def check_recovery(progress, origin):
     try:
         stats, ids = loadmod("clear-cockpit-reauth-tags")["execute_panel"](CLI, PRIV)
     except Exception as exc:
-        raise Problem("授权核验未完成。请先只读评估核对现有标签，未继续写入评级。") from exc
+        raise Problem("授权核验未完成。请先只读评估核对现有标签，未继续写入评级。",
+                      "verification_failed", stage="authorization",
+                      stats=recovery_counts(getattr(exc, "stats", None) or {})) from exc
     stats.update(at=clock(time.time()), source=origin)
     try:
         write(HOME / "recovery-last.json", dict(stats=stats, keys=[code(i) for i in ids]))
     except Exception as exc:
         raise Problem(
-            f"已确认清除 {stats['cleared']} 个授权标签，但未能保存检测记录。请先只读复核。"
+            f"已确认清除 {stats['cleared']} 个授权标签，但未能保存检测记录。请先只读复核。",
+            "receipt_failed", stage="receipt", stats=recovery_counts(stats),
         ) from exc
+    return stats
+
+
+def quick_recovery(progress=lambda s: None, origin="scheduled"):
+    """The opted-in scheduler checks tagged accounts without a full assessment."""
+    require_write()
+    stats = check_recovery(progress, origin)
+    if stats["cleared"]:
+        # A fresh rating plan is needed only after confirmed recovery changed a tag.
+        try:
+            panel = sync_ratings(progress, origin, stats)
+            stats["synced"] = panel["syncResult"]["changed"]
+        except Exception as exc:
+            raise operation_error(exc, "assessment", recovery_counts(stats)) from exc
+    return stats
+
+
+def resolve_pending_recovery(expected, progress=lambda s: None):
+    """Use a one-use preview to build a new plan for interrupted clearing."""
+    require_write()
+    need(isinstance(expected, str) and bool(expected), "请先重新预览待核实账号。")
+    progress("重新读取未完成清标的账号，核对最新授权证据")
+    try:
+        stats, ids = loadmod("clear-cockpit-reauth-tags")["execute_panel"](
+            CLI, PRIV, expected=expected, retry_pending=True)
+    except Exception as exc:
+        raise Problem("未完成清标的重新核验未通过，请刷新并核对当前状态。",
+                      "verification_failed", stage="recovery",
+                      stats=recovery_counts(getattr(exc, "stats", None) or {})) from exc
+    stats.update(at=clock(time.time()), source="manual")
+    try:
+        write(HOME / "recovery-last.json", dict(stats=stats, keys=[code(i) for i in ids]))
+        if stats["cleared"]:
+            sync_ratings(progress, "manual", stats)
+        else:
+            collect(progress)
+    except Exception as exc:
+        raise operation_error(exc, "receipt", recovery_counts(stats)) from exc
     return stats
 
 
@@ -632,22 +708,33 @@ def review_and_sync(progress=lambda s: None, origin="manual"):
     except Exception as exc:
         if recovery["cleared"]:
             raise Problem(
-                f"已核验并清除 {recovery['cleared']} 个授权标签，后续评级未完成。请先只读评估核对。"
+                f"已核验并清除 {recovery['cleared']} 个授权标签，后续评级未完成。请先只读评估核对。",
+                getattr(exc, "code", "operation_failed"),
+                stage=getattr(exc, "stage", "") or "assessment",
+                stats={**recovery_counts(recovery), **(getattr(exc, "stats", None) or {})},
             ) from exc
-        raise
+        raise operation_error(exc, "assessment", recovery_counts(recovery)) from exc
 
 
 def sync_ratings(progress, origin, recovery, floors=0):
-    panel = collect(progress)
+    try:
+        panel = collect(progress)
+    except Exception as exc:
+        raise operation_error(exc, "assessment", recovery_counts(recovery)) from exc
     progress("核对六类管理标签与授权证据")
     ops = addon("label_ops")
-    count = ops["sync_all"](globals(), panel, origin, progress)
+    try:
+        count = ops["sync_all"](globals(), panel, origin, progress)
+    except Exception as exc:
+        raise operation_error(exc, "labels", recovery_counts(recovery)) from exc
     if count:
         progress("已回读标签，正在复核最新账号状态")
         try:
             final = collect(progress)
         except Exception as exc:
-            raise Problem("写入已核验，但后续复核未完成。请先只读评估，勿重复提交。") from exc
+            raise Problem("写入已核验，但后续复核未完成。请先只读评估，勿重复提交。",
+                          "partial_write", stage="readback",
+                          stats={**recovery_counts(recovery), "synced": count}) from exc
     else:
         final = panel
     pending = sum(bool(r["change"]) for r in final["rows"])
@@ -665,9 +752,16 @@ def sync_ratings(progress, origin, recovery, floors=0):
     )
     if count:
         # One follow-up snapshot per write. Never loop on drifting metrics or reapply a prior plan.
-        need(not final.get("locked"), "标签已回读，后续评估预检未通过。请重新只读评估。")
+        if final.get("locked"):
+            raise Problem("标签已回读，后续评估预检未通过。请重新只读评估。",
+                          "partial_write", stage="readback",
+                          stats={**recovery_counts(recovery), "synced": count})
     final["syncResult"] = result
-    write(choose(final["id"]) / "panel.json", final)
+    try:
+        write(choose(final["id"]) / "panel.json", final)
+    except Exception as exc:
+        raise Problem("标签已核验，但未能保存本轮同步回执。", "receipt_failed",
+                      stage="receipt", stats={**recovery_counts(recovery), "synced": count}) from exc
     return final
 
 
@@ -1262,6 +1356,7 @@ def serve(auto_open, open_tag_emails=False):
     email_session = exporter["EmailSession"]()
     last = [time.monotonic()]
     session_files = set()
+    pending_preview = [None]
     state = {"busy": False, "step": "", "error": "", "result": "", "filename": ""}
     latch = Lock()
 
@@ -1276,32 +1371,9 @@ def serve(auto_open, open_tag_emails=False):
         try:
             if act == "schedule":
                 progress("正在核对本机定时评估任务")
-                need(
-                    args.get("confirm") == "set-reviewed-schedule"
-                    and type(args.get("hours")) is int
-                    and args["hours"] in (0, 1, 3, 6, 12, 24)
-                    and type(args.get("notify")) is bool
-                    and type(args.get("syncLabels")) is bool,
-                    "未确认定时评估选项。",
-                )
-                if args["syncLabels"]:
-                    require_write()
-                if args["syncLabels"]:
-                    need(
-                        args.get("confirmLabels") == "sync-all-reviewed-labels", "未确认定时更新管理标签。"
-                    )
-                saved = addon("schedule")["configure"](
-                    globals(), args["hours"], args["notify"], args["syncLabels"]
-                )
-                need(
-                    saved["available"]
-                    and not saved["error"]
-                    and saved["hours"] == args["hours"]
-                    and saved["syncLabels"] == args["syncLabels"],
-                    "计划回读不一致，请先重新打开设置核对。",
-                )
+                saved = configure_schedule_request(args)
                 result = (
-                    ("已更新定时评估和六类标签同步。" if args["syncLabels"] else "已更新本机只读评估计划。")
+                    ("已更新定时评估和六类标签同步。" if saved["syncLabels"] else "已更新本机只读评估计划。")
                     if args["hours"]
                     else "已关闭定时评估。"
                 )
@@ -1314,6 +1386,11 @@ def serve(auto_open, open_tag_emails=False):
                         need(WRITES_ENABLED, "默认只读。请通过启动器显式开启写入后再执行同步。")
                         need(args.get("confirm") == "sync-all-reviewed-labels", "未确认同步管理标签。")
                         result = sync_message(review_and_sync(progress))
+                    elif act == "pendingResolve":
+                        stats = resolve_pending_recovery(args["pendingExpected"], progress)
+                        result = (f"已重新核验：清标 {stats['cleared']} 个，"
+                                  f"已完成协调 {stats.get('reconciled', 0)} 个，"
+                                  f"仍待核实 {stats['pending']} 个。")
                     elif act in ("apply", "rollback", "criteria"):
                         result = dispatch_sensitive(act, args, progress)
                     elif act == "export":
@@ -1405,6 +1482,21 @@ def serve(auto_open, open_tag_emails=False):
                     with exclusive():
                         result = runtime_status()
                     return self.send(200, result)
+                if act == "enableWrite":
+                    need(args.get("confirm") == "open-write-session", "请先确认开启本次标签写入。")
+                    with latch:
+                        need(not state["busy"], "当前操作尚未完成，请稍候。")
+                    if WRITES_ENABLED:
+                        return self.send(200, {"opened": False, "alreadyEnabled": True})
+                    return self.send(200, addon("instance")["launch_write"](globals()))
+                if act == "pendingPreview":
+                    require_write()
+                    with exclusive():
+                        summary, expected = loadmod("clear-cockpit-reauth-tags")["preview_pending"](CLI, PRIV)
+                    nonce = secrets.token_urlsafe(24)
+                    with latch:
+                        pending_preview[0] = dict(nonce=nonce, expected=expected, at=time.monotonic())
+                    return self.send(200, dict(summary, nonce=nonce))
                 if act in ("emailTags", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
                     result = email_action(exporter, email_session, args)
                     if act == "emailTxt":
@@ -1444,9 +1536,9 @@ def serve(auto_open, open_tag_emails=False):
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         True,
                     )
-                if act in ("export", "apply", "review", "reviewSync", "rollback", "schedule", "criteria"):
-                    if act in ("reviewSync", "apply", "rollback") or (
-                        act == "schedule" and args.get("syncLabels")
+                if act in ("export", "apply", "review", "reviewSync", "rollback", "schedule", "criteria", "pendingResolve"):
+                    if act in ("reviewSync", "apply", "rollback", "pendingResolve") or (
+                        act == "schedule" and args.get("syncLabels") is True
                     ):
                         require_write()
                     if act == "reviewSync":
@@ -1469,6 +1561,15 @@ def serve(auto_open, open_tag_emails=False):
                         need(args.get("id"), "未选定评估记录。")
                     with latch:
                         need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        if act == "pendingResolve":
+                            preview = pending_preview[0]
+                            pending_preview[0] = None
+                            need(args.get("confirm") == "recheck-pending-recovery"
+                                 and preview is not None and type(args.get("nonce")) is str
+                                 and secrets.compare_digest(preview["nonce"], args["nonce"])
+                                 and 0 <= time.monotonic() - preview["at"] <= 300,
+                                 "待核实清标预览已失效，请重新预览。")
+                            args = {"pendingExpected": preview["expected"]}
                         state.update(busy=True, step="正在准备本机数据", result="", error="", filename="")
                     Thread(target=task, args=(act, args), daemon=False).start()
                     return self.send(200, {"accepted": True})
@@ -1483,15 +1584,30 @@ def serve(auto_open, open_tag_emails=False):
     host = "127.0.0.1:" + str(server.server_port)
     origin = "http://" + host
     link = origin + "/#" + secret
-    if auto_open:
-        webbrowser.open(link)
-    else:
-        print(link, flush=True)
+    instance = addon("instance") if auto_open else None
+    lease = None
+    renewed = time.monotonic()
     try:
+        if instance:
+            lease = instance["acquire"](globals(), "write" if WRITES_ENABLED else "read-only",
+                                        endpoint=origin, secret=secret)
+            link = lease.url
+            if open_tag_emails:
+                link = link.replace("/#", "/?open=tag-emails#", 1)
+            webbrowser.open(link)
+            if lease["reused"]:
+                return
+        else:
+            print(link, flush=True)
         while time.monotonic() - last[0] < 3600 or state["busy"]:
             server.handle_request()
+            if instance and time.monotonic() - renewed >= 60:
+                instance["publish"](globals(), lease, ttl=3600)
+                renewed = time.monotonic()
     finally:
         server.server_close()
+        if instance and lease and lease["owner"]:
+            instance["cleanup"](globals(), lease)
 
 
 def install():

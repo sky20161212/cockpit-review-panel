@@ -16,6 +16,8 @@ import traceback
 HOURS = (1, 3, 6, 12, 24)
 SETTINGS = "schedule.json"
 RECEIPT = "scheduled-last.json"
+QUICK_RECEIPT = "scheduled-recovery-last.json"
+QUICK_MINUTES = 5
 UNAVAILABLE = "Windows 任务计划程序不可用，或当前用户没有访问权限。"
 CONFLICT = "已有同名 Windows 任务，无法核对为此面板的任务。"
 MISMATCH = "面板设置与 Windows 计划任务不一致，请重新保存定时设置。"
@@ -49,6 +51,39 @@ RESULT_ERRORS = {
     "busy": "面板正在执行其他操作，本轮后台评估已跳过。",
 }
 NOTIFICATION_STATES = ("disabled", "not_needed", "submitted", "failed")
+SYNC_FIELDS = (
+    "synced", "reauthChecked", "reauthCleared", "reauthStillRequired",
+    "reauthUnverified", "reauthPending", "floorRaised", "floorPending", "labelsPending",
+)
+STAT_ALIASES = dict(changed="synced", checked="reauthChecked", cleared="reauthCleared",
+                    stillRequired="reauthStillRequired", unverified="reauthUnverified", pending="reauthPending")
+STAGES = ("authorization", "assessment", "labels", "readback", "receipt", "quota", "recovery")
+ERROR_CODES = ("operation_failed", "verification_failed", "partial_write", "write_pending", "busy",
+               "permission_denied", "backend_unavailable", "receipt_failed")
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def _stamp(moment):
+    return moment.astimezone().isoformat(timespec="seconds")
+
+
+def _instant(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", value):
+        raise ValueError("Invalid timestamp")
+    return datetime.fromisoformat(value)
+
+
+def _sync_counts(data):
+    result = {}
+    if isinstance(data, dict):
+        for name, value in data.items():
+            field = STAT_ALIASES.get(name, name)
+            if field in SYNC_FIELDS and type(value) is int and value >= 0:
+                result[field] = value
+    return result
 
 
 def _settings(ctx):
@@ -69,44 +104,37 @@ def _settings(ctx):
         and (data["notify"] or data.get("syncLabels", False))
     ):
         raise ValueError(SETTINGS_ERROR)
+    if "firstFullAt" in data:
+        _instant(data["firstFullAt"])
     return data
 
 
-def _last(ctx):
+def _last(ctx, filename=RECEIPT):
     try:
-        data = ctx["read"](ctx["HOME"] / RECEIPT)
+        data = ctx["read"](ctx["HOME"] / filename)
         at, status, notification = data["at"], data["status"], data["notification"]
-        if (
-            not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", at)
-            or status not in RESULT_ERRORS
-            or notification not in NOTIFICATION_STATES
-        ):
+        if status not in RESULT_ERRORS or notification not in NOTIFICATION_STATES:
             return None
-        datetime.fromisoformat(at)
-        counts = {field: data[field] for field in COUNT_FIELDS}
+        _instant(at)
+        counts = {field: data[field] for field in COUNT_FIELDS if field in data}
+        if filename == RECEIPT and status == "completed" and len(counts) != len(COUNT_FIELDS):
+            return None
         if any(type(value) is not int or value < 0 for value in counts.values()):
             return None
-        synced = data.get("synced")
-        if synced is not None and (type(synced) is not int or synced < 0):
-            return None
-        for field in (
-            "reauthChecked",
-            "reauthCleared",
-            "reauthUnverified",
-            "reauthPending",
-            "floorRaised",
-            "floorPending",
-        ):
-            if field in data:
-                if type(data[field]) is not int or data[field] < 0:
-                    return None
-                counts[field] = data[field]
+        counts.update(_sync_counts(data))
+        success = at if status == "completed" else data.get("lastSuccessAt")
+        if success is not None:
+            _instant(success)
+        token = data.get("scheduleToken", "")
         return dict(
             at=at,
             status=status,
             notification=notification,
             error=RESULT_ERRORS[status],
-            synced=synced,
+            lastSuccessAt=success,
+            stage=data.get("stage") if data.get("stage") in STAGES else None,
+            code=data.get("code") if data.get("code") in ERROR_CODES else None,
+            _token=token if isinstance(token, str) else "",
             **counts,
         )
     except (OSError, ValueError, TypeError, KeyError):
@@ -210,15 +238,34 @@ def _owned(task, spec, token):
     )
 
 
-def _matches(task, hours):
+def _first_trigger(first_full, hours, sync):
+    if sync:
+        return first_full - timedelta(hours=hours) + timedelta(minutes=QUICK_MINUTES)
+    return first_full
+
+
+def _matches(task, hours, sync=False, first_full=None):
     if not hours or not task.Enabled:
         return False
     definition = task.Definition
     if definition.Triggers.Count != 1:
         return False
     trigger = definition.Triggers.Item(1)
+    modern = first_full is not None
+    if modern:
+        boundary = trigger.StartBoundary
+        if not isinstance(boundary, str):
+            return False
+        try:
+            start = datetime.fromisoformat(boundary.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if start != _first_trigger(first_full, hours, sync):
+            return False
     valid_intervals = [f"PT{hours}H", f"PT{hours * 60}M"]
-    if hours == 24:
+    if modern and sync:
+        valid_intervals = [f"PT{QUICK_MINUTES}M"]
+    elif hours == 24:
         valid_intervals.append("P1D")
     return (
         trigger.Type == TASK_TRIGGER_TIME
@@ -227,13 +274,13 @@ def _matches(task, hours):
         and not trigger.EndBoundary
         and trigger.Repetition.Interval in valid_intervals
         and not trigger.Repetition.Duration
-        and not definition.Settings.StartWhenAvailable
+        and bool(definition.Settings.StartWhenAvailable) == modern
         and not definition.Settings.WakeToRun
         and definition.Settings.MultipleInstances == TASK_INSTANCES_IGNORE_NEW
     )
 
 
-def _definition(service, spec, token, hours):
+def _definition(service, spec, token, hours, sync, first_full):
     definition = service.NewTask(0)
     definition.RegistrationInfo.Description = _marker(token)
     definition.Principal.UserId = spec.sid
@@ -242,18 +289,17 @@ def _definition(service, spec, token, hours):
     settings = definition.Settings
     settings.Enabled = True
     settings.AllowDemandStart = False
-    settings.StartWhenAvailable = False
+    settings.StartWhenAvailable = True
     settings.WakeToRun = False
     settings.DisallowStartIfOnBatteries = False
     settings.StopIfGoingOnBatteries = False
     settings.MultipleInstances = TASK_INSTANCES_IGNORE_NEW
     settings.ExecutionTimeLimit = "PT30M"
     trigger = definition.Triggers.Create(TASK_TRIGGER_TIME)
-    trigger.StartBoundary = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
+    first_tick = _first_trigger(first_full, hours, sync)
+    trigger.StartBoundary = first_tick.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     trigger.Enabled = True
-    trigger.Repetition.Interval = f"PT{hours}H"
+    trigger.Repetition.Interval = f"PT{QUICK_MINUTES}M" if sync else f"PT{hours}H"
     action = definition.Actions.Create(TASK_ACTION_EXEC)
     action.Path = spec.path
     action.Arguments = spec.arguments
@@ -283,8 +329,13 @@ def _remove_owned(folder, spec, token):
 
 def get_status(ctx):
     """Read local consent and the corresponding registered Windows task."""
+    last, quick = _last(ctx), _last(ctx, QUICK_RECEIPT)
+    last_token = last.pop("_token") if last else ""
+    quick_token = quick.pop("_token") if quick else ""
     state = dict(
-        enabled=False, hours=0, notify=False, syncLabels=False, last=_last(ctx), available=True, error=""
+        enabled=False, hours=0, notify=False, syncLabels=False, last=last, quick=quick,
+        lastSuccessAt=last.get("lastSuccessAt") if last else None,
+        nextRunAt=None, nextRecoveryAt=None, recoveryMinutes=0, available=True, error=""
     )
     try:
         settings = _settings(ctx)
@@ -292,22 +343,49 @@ def get_status(ctx):
         return dict(state, error=SETTINGS_ERROR)
     try:
         spec = _task_spec(ctx)
-        return _scheduler(_inspect_task, spec, settings, state)
+        return _scheduler(_inspect_task, spec, settings, state, last_token, quick_token)
     except Exception:
         return dict(state, available=False, error=UNAVAILABLE)
 
 
-def _inspect_task(_service, folder, spec, settings, state):
+def _next_slot(first, interval, previous):
+    if previous is None or previous < first:
+        return first
+    return first + (1 + (previous - first) // interval) * interval
+
+
+def _inspect_task(_service, folder, spec, settings, state, last_token, quick_token):
     task = _get_task(folder, spec)
     if task is not None and not _owned(task, spec, settings["token"]):
         return dict(state, error=CONFLICT)
-    if task is not None and _matches(task, settings["hours"]):
+    hours, sync = settings["hours"], settings.get("syncLabels", False)
+    first = _instant(settings["firstFullAt"]) if "firstFullAt" in settings else None
+    modern = first is not None
+    if task is not None and _matches(task, hours, sync, first):
+        next_full = next_quick = None
+        if modern:
+            last = _instant(state["last"]["at"]) if last_token == settings["token"] else None
+            interval = timedelta(hours=hours)
+            next_full = _stamp(_next_slot(first, interval, last))
+            if sync:
+                quick = _instant(state["quick"]["at"]) if quick_token == settings["token"] else None
+                last_check = max((value for value in (last, quick) if value is not None), default=None)
+                tick = timedelta(minutes=QUICK_MINUTES)
+                next_quick = _stamp(_next_slot(_first_trigger(first, hours, sync), tick, last_check))
+        else:
+            native_next = getattr(task, "NextRunTime", None)
+            if isinstance(native_next, datetime) and native_next.year >= 2000:
+                next_full = _stamp(native_next)
         return dict(
             state,
             enabled=True,
-            hours=settings["hours"],
+            hours=hours,
             notify=settings["notify"],
-            syncLabels=settings.get("syncLabels", False),
+            syncLabels=sync,
+            nextRunAt=next_full,
+            nextRecoveryAt=next_quick,
+            recoveryMinutes=QUICK_MINUTES if modern and sync else 0,
+            managedCadence=modern,
         )
     if task is not None or settings["hours"]:
         return dict(state, error=MISMATCH)
@@ -315,13 +393,13 @@ def _inspect_task(_service, folder, spec, settings, state):
 
 
 def configure(ctx, hours, notify, sync=False):
-    """Apply a setting explicitly confirmed by the authenticated panel UI."""
+    """False is the historical default. Explicit None preserves the verified task's consent."""
     problem = ctx["Problem"]
     if (
         type(hours) is not int
         or hours not in (0, *HOURS)
         or type(notify) is not bool
-        or type(sync) is not bool
+        or sync is not None and type(sync) is not bool
         or not hours
         and (notify or sync)
     ):
@@ -343,9 +421,12 @@ def configure(ctx, hours, notify, sync=False):
         return get_status(ctx)
 
 
-def _save_settings(ctx, token, hours, notify, sync=False):
+def _save_settings(ctx, token, hours, notify, sync=False, first_full=None):
+    settings = dict(token=token, hours=hours, notify=notify, syncLabels=sync)
+    if first_full is not None:
+        settings["firstFullAt"] = _stamp(first_full)
     try:
-        ctx["write"](ctx["HOME"] / SETTINGS, dict(token=token, hours=hours, notify=notify, syncLabels=sync))
+        ctx["write"](ctx["HOME"] / SETTINGS, settings)
     except OSError:
         raise ctx["Problem"](WRITE_ERROR) from None
 
@@ -356,6 +437,13 @@ def _configure_task(service, folder, ctx, spec, saved, hours, notify, sync=False
     task = _get_task(folder, spec)
     if task is not None and not _owned(task, spec, token):
         raise problem(CONFLICT)
+    saved_first = _instant(saved["firstFullAt"]) if "firstFullAt" in saved else None
+    if sync is None:
+        sync = bool(hours and saved.get("syncLabels"))
+        if sync and (task is None or not _matches(task, saved["hours"], True, saved_first)):
+            raise problem("无法确认原任务的同步授权，请明确选择是否启用定时同步。")
+        if hours and not sync and task is not None and saved_first and not _matches(task, saved["hours"], False, saved_first):
+            raise problem(MISMATCH)
     if not hours:
         if token:
             # Revoke consent before touching a potentially failing Windows task operation.
@@ -370,8 +458,8 @@ def _configure_task(service, folder, ctx, spec, saved, hours, notify, sync=False
         return
     if not Path(spec.path).is_file() or not (Path(spec.root) / "cockpit-review-panel.py").is_file():
         raise problem("缺少本机 pythonw.exe 或面板脚本。")
-    if task is not None and _matches(task, hours):
-        _save_settings(ctx, token, hours, notify, sync)
+    if task is not None and hours == saved["hours"] and saved_first and _matches(task, hours, sync, saved_first):
+        _save_settings(ctx, token, hours, notify, sync, saved_first)
         return
     # The settings file is shared across versions. Commit a fresh token only
     # after registration so the old task remains authorized until the handover.
@@ -379,14 +467,15 @@ def _configure_task(service, folder, ctx, spec, saved, hours, notify, sync=False
     previous = None
     try:
         previous = task.Definition if task is not None else None
-        definition = _definition(service, spec, new_token, hours)
+        first_full = _now() + timedelta(hours=hours)
+        definition = _definition(service, spec, new_token, hours, sync, first_full)
         if previous is not None:
             _remove_owned(folder, spec, token)
         _create(folder, spec, definition)
         current = _get_task(folder, spec)
-        if current is None or not _owned(current, spec, new_token) or not _matches(current, hours):
+        if current is None or not _owned(current, spec, new_token) or not _matches(current, hours, sync, first_full):
             raise ValueError(CHANGE_ERROR)
-        _save_settings(ctx, new_token, hours, notify, sync)
+        _save_settings(ctx, new_token, hours, notify, sync, first_full)
     except Exception as error:
         try:
             current = _get_task(folder, spec)
@@ -483,18 +572,25 @@ def _notify(receipt):
             win32gui.DestroyWindow(hwnd)
 
 
-def _record(ctx, status, counts, notify=False):
+def _record(ctx, status, counts, notify=False, *, filename=RECEIPT, stage=None, code=None):
+    previous = _last(ctx, filename)
+    at = _stamp(_now())
+    success = at if status == "completed" else (previous or {}).get("lastSuccessAt")
     receipt = dict(
-        at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        at=at,
         status=status,
         error=RESULT_ERRORS[status],
         notification="not_needed" if notify else "disabled",
+        lastSuccessAt=success,
+        scheduleToken=_settings(ctx)["token"],
         **counts,
     )
-    path = ctx["HOME"] / RECEIPT
+    if status == "failed":
+        receipt.update(stage=stage, code=code)
+    path = ctx["HOME"] / filename
     ctx["write"](path, receipt)
     if notify and (
-        status == "failed" or counts["alerts"] or counts.get("reauthPending") or counts.get("floorPending")
+        status == "failed" or counts.get("alerts") or counts.get("reauthPending") or counts.get("floorPending")
     ):
         try:
             _notify(receipt)
@@ -504,49 +600,62 @@ def _record(ctx, status, counts, notify=False):
         ctx["write"](path, receipt)
 
 
+def _run_due(ctx, state):
+    quick = False
+    if state.get("managedCadence"):
+        now = _now()
+        if now < _instant(state["nextRunAt"]):
+            if not state["nextRecoveryAt"] or now < _instant(state["nextRecoveryAt"]):
+                return 0
+            quick = True
+    filename = QUICK_RECEIPT if quick else RECEIPT
+    notify = state["notify"] and not quick
+    counts = {}
+    stage = "recovery" if quick else "assessment"
+
+    def progress(update):
+        nonlocal stage
+        if isinstance(update, dict):
+            if update.get("stage") in STAGES:
+                stage = update["stage"]
+            counts.update(_sync_counts(update.get("stats")))
+
+    try:
+        if state.get("syncLabels") is True:
+            ctx["set_write_permission"](True)
+            try:
+                if quick:
+                    counts.update(_sync_counts(ctx["quick_recovery"](progress=progress, origin="scheduled")))
+                else:
+                    panel = ctx["review_and_sync"](progress=progress, origin="scheduled")
+                    counts.update(_sync_counts(panel["syncResult"]))
+                    counts.update(_counts(panel))
+            finally:
+                ctx["set_write_permission"](False)
+        else:
+            counts = _counts(ctx["collect"]())
+    except Exception as exc:
+        if getattr(exc, "stage", None) in STAGES:
+            stage = exc.stage
+        code = getattr(exc, "code", None)
+        counts.update(_sync_counts(getattr(exc, "stats", None)))
+        _record(ctx, "failed", counts, notify, filename=filename, stage=stage,
+                code=code if code in ERROR_CODES else "operation_failed")
+        return 1
+    _record(ctx, "completed", counts, notify, filename=filename)
+    return 0
+
+
 def run_scheduled(ctx):
-    """Evaluate only when native registration and explicit local consent agree."""
+    """Verify consent under the operation lock and coalesce all missed slots into one run."""
     try:
         if not get_status(ctx)["enabled"]:
             return 0
-        entered = False
-        try:
-            with ctx["exclusive"]():
-                entered = True
-                state = get_status(ctx)
-                if not state["enabled"]:
-                    return 0
-                try:
-                    if state.get("syncLabels") is True:
-                        # Consent is persisted only after the panel's explicit confirmation
-                        # and the owned Windows task is verified under the operation lock.
-                        ctx["set_write_permission"](True)
-                        try:
-                            panel = ctx["review_and_sync"](origin="scheduled")
-                        finally:
-                            ctx["set_write_permission"](False)
-                        counts = _counts(panel)
-                        counts["synced"] = panel["syncResult"]["changed"]
-                        for field in (
-                            "reauthChecked",
-                            "reauthCleared",
-                            "reauthUnverified",
-                            "reauthPending",
-                            "floorRaised",
-                            "floorPending",
-                        ):
-                            if field in panel["syncResult"]:
-                                counts[field] = panel["syncResult"][field]
-                    else:
-                        counts = _counts(ctx["collect"]())
-                except Exception:
-                    _record(ctx, "failed", dict.fromkeys(COUNT_FIELDS, 0), state["notify"])
-                    return 1
-                _record(ctx, "completed", counts, state["notify"])
-        except ctx["Problem"]:
-            if entered or not get_status(ctx)["enabled"]:
-                return 1
-            _record(ctx, "busy", dict.fromkeys(COUNT_FIELDS, 0))
+        with ctx["exclusive"]():
+            state = get_status(ctx)
+            return _run_due(ctx, state) if state["enabled"] else 0
+    except ctx["Problem"] as exc:
+        # The lock holder owns the receipt. Another invocation cannot overwrite its progress.
+        return 0 if getattr(exc, "code", None) == "busy" else 1
     except Exception:
         return 1
-    return 0

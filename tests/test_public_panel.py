@@ -11,6 +11,7 @@ from runpy import run_path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -68,12 +69,28 @@ def run_cli(argv, **kwargs):
     return subprocess.CompletedProcess(argv, 0, json.dumps({"rows": selected}), "")
 
 sys.argv = [str(panel), "serve", "--no-open"]
+if os.environ.get("PANEL_PENDING_FIXTURE") == "1":
+    sys.argv.append("--allow-write")
 with (
     patch("subprocess.run", side_effect=run_cli),
     patch("subprocess.Popen", side_effect=unexpected),
     patch.object(socket.socket, "connect", unexpected),
 ):
-    run_path(panel, run_name="__main__")
+    ctx = run_path(panel)["main"].__globals__
+    if os.environ.get("PANEL_PENDING_FIXTURE") == "1":
+        real_loader = ctx["loadmod"]
+        def fixture_loader(name):
+            if name == "clear-cockpit-reauth-tags":
+                return {"preview_pending": lambda *a: (
+                    dict(pending=2, tagged=1, absent=1, missing=0), "fixture-guard")}
+            return real_loader(name)
+        def resolve(expected, progress):
+            assert expected == "fixture-guard"
+            with calls.open("a", encoding="utf-8") as stream:
+                stream.write("resolved\\n")
+            return dict(cleared=1, reconciled=1, pending=0)
+        ctx.update(loadmod=fixture_loader, resolve_pending_recovery=resolve)
+    ctx["main"]()
 """
 
 
@@ -477,14 +494,14 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("@example.invalid", html)
 
     @contextmanager
-    def loopback(self, accounts=(), credentials=None):
+    def loopback(self, accounts=(), credentials=None, *, pending=False):
         roster = self.home / "fixture-roster.json"
         self.save_roster(roster, accounts)
         fixture = self.home / "fixture-credentials.json"
         if credentials is not None:
             fixture.write_text(json.dumps(credentials, ensure_ascii=False), encoding="utf-8")
         self.cli.touch()
-        env = dict(os.environ, COCKPIT_REVIEW_ALLOW_WRITE="1")
+        env = dict(os.environ, COCKPIT_REVIEW_ALLOW_WRITE="1", PANEL_PENDING_FIXTURE="1" if pending else "0")
         command = [sys.executable, "-X", "utf8", "-B", "-c", HTTP_FIXTURE,
                    ROOT / "cockpit-review-panel.py", roster, fixture,
                    self.home / "credential-calls", self.home / "changed-roster.json", self.home / "runtime-calls"]
@@ -526,10 +543,37 @@ class ReviewTests(unittest.TestCase):
             for override in ({"X-Panel": "wrong"}, {"Origin": "https://example.invalid"}, {"Host": "example.invalid"}):
                 self.assertEqual(post({"act": "load"}, override)[0], 403)
             self.assertFalse(json.loads(post({"act": "load"})[2])["writesEnabled"])
-            for act in ("apply", "rollback", "reviewSync", "schedule"):
+            for act in ("apply", "rollback", "reviewSync", "schedule", "pendingPreview", "pendingResolve"):
                 status, _, reply = post({"act": act, "syncLabels": True, "confirm": "sync-all-reviewed-labels"})
                 self.assertEqual(status, 400)
                 self.assertIn("只读", json.loads(reply)["error"])
+            self.assertEqual(post({"act": "enableWrite"})[0], 400)
+
+    def test_pending_recovery_http_nonce_is_confirmed_rotated_and_single_use(self):
+        with self.loopback(pending=True) as (post, _):
+            self.assertEqual(post({"act": "pendingPreview"}, {"X-Panel": "wrong"})[0], 403)
+            first = json.loads(post({"act": "pendingPreview"})[2])
+            second = json.loads(post({"act": "pendingPreview"})[2])
+            self.assertNotEqual(first["nonce"], second["nonce"])
+            self.assertEqual(set(second), {"pending", "tagged", "absent", "missing", "nonce"})
+            self.assertNotIn("fixture-guard", json.dumps(second))
+            self.assertEqual(post({"act": "pendingResolve", "nonce": first["nonce"],
+                                   "confirm": "recheck-pending-recovery"})[0], 400)
+            current = json.loads(post({"act": "pendingPreview"})[2])
+            self.assertEqual(post({"act": "pendingResolve", "nonce": current["nonce"]})[0], 400)
+            self.assertFalse((self.home / "credential-calls").exists())
+            current = json.loads(post({"act": "pendingPreview"})[2])
+            request = dict(act="pendingResolve", nonce=current["nonce"], confirm="recheck-pending-recovery")
+            self.assertEqual(post(request)[0], 200)
+            for _ in range(50):
+                status = json.loads(post({"act": "status"})[2])
+                if not status["busy"]:
+                    break
+                time.sleep(0.02)
+            self.assertFalse(status["busy"])
+            self.assertEqual(status["error"], "")
+            self.assertEqual(post(request)[0], 400)
+            self.assertEqual((self.home / "credential-calls").read_text().splitlines(), ["resolved"])
 
     def test_loopback_runtime_status_requires_session_and_is_on_demand(self):
         marker = self.home / "runtime-calls"

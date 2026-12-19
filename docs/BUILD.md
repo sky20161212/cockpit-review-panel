@@ -32,10 +32,10 @@ python scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows
 
 | 启动参数 | 行为 |
 | --- | --- |
-| 双击或无参数 | 以默认只读权限打开面板 |
+| 双击或无参数 | 以默认只读权限打开面板；复用同版本同权限的已有实例 |
 | `--tag-emails` | 直接打开按标签导出邮箱的说明窗口，点击查看后才读取标签 |
 | `--tag-emails --allow-write` | 在导出窗口允许另行确认授权恢复核验及单标签清理 |
-| `--allow-write` | 显式允许本次面板进程进入写入流程 |
+| `--allow-write` | 显式打开或复用允许标签写入的面板；也可在页面点“开启标签写入” |
 | `--demo` | 打开合成数据演示 |
 | `--demo --output "示例 报告.html"` | 将合成演示保存到指定的新文件 |
 | `--self-test` | 运行自检，通过时退出码为 0 |

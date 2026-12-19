@@ -258,7 +258,7 @@ def check_email_browser(url, output):
         page.locator("[data-act='runtimeStatus']").first.click()
         page.wait_for_function("() => document.getElementById('runtimeRefresh') && !document.getElementById('runtimeRefresh').disabled")
         health = page.locator("#runtimeStatus").inner_text()
-        if "0.4.0" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
+        if "0.5.0" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
             raise AssertionError("The runtime status panel did not display verified readiness")
         page.screenshot(path=output / "runtime-status.png")
         browser.close()
@@ -305,14 +305,69 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                 raise ValueError("Live panel did not honor the explicit write permission")
             if state.get("openTagEmails") is not tag_emails:
                 raise ValueError("Unexpected email dialog startup mode")
-            if state.get("appVersion") != "0.4.0":
+            if state.get("appVersion") != "0.5.0":
                 raise ValueError("Missing release version")
+            # A second launcher must exit after reopening the existing same-mode
+            # server. It must not create another interpreter or change consent.
+            address.unlink()
+            duplicate = subprocess.Popen(args, env=child_env, cwd=profile)
+            try:
+                duplicate.wait(timeout=30)
+                if duplicate.returncode or not address.is_file():
+                    raise ValueError("Repeated launch did not reuse the existing panel")
+                reused = urlsplit(address.read_text(encoding="utf-8"))
+                if (reused.netloc, reused.fragment) != (url.netloc, url.fragment):
+                    raise ValueError("Repeated launch created a separate session")
+            finally:
+                if duplicate.poll() is None:
+                    subprocess.run(["taskkill", "/PID", str(duplicate.pid), "/T", "/F"],
+                                   check=True, stdout=subprocess.DEVNULL, timeout=20)
+                    duplicate.wait(timeout=20)
+            connection.request("POST", "/api", '{"act":"enableWrite"}', headers)
+            no_confirmation = connection.getresponse()
+            no_confirmation.read()
+            if no_confirmation.status != 400:
+                raise ValueError("Write mode opened without explicit confirmation")
+            if not allow_write and not tag_emails:
+                address.unlink()
+                connection.request("POST", "/api", json.dumps(dict(
+                    act="enableWrite", confirm="open-write-session")), headers)
+                opened = connection.getresponse()
+                launch = json.loads(opened.read())
+                if opened.status != 200 or launch.get("status") != "launched" or type(launch.get("pid")) is not int:
+                    raise ValueError("Confirmed write-mode launcher did not start")
+                try:
+                    deadline = time.monotonic() + 30
+                    while not address.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    if not address.is_file():
+                        raise ValueError("Confirmed write-mode launcher did not open a browser session")
+                    write_url = urlsplit(address.read_text(encoding="utf-8"))
+                    if write_url.netloc == url.netloc or write_url.fragment == url.fragment:
+                        raise ValueError("Read-only session was silently promoted to write mode")
+                    writer = http.client.HTTPConnection(write_url.hostname, write_url.port, timeout=10)
+                    try:
+                        writer.request("POST", "/api", '{"act":"load"}', {
+                            "Content-Type": "application/json", "X-Panel": write_url.fragment,
+                            "Origin": "http://" + write_url.netloc})
+                        response = writer.getresponse()
+                        if response.status != 200 or json.loads(response.read()).get("writesEnabled") is not True:
+                            raise ValueError("Confirmed write-mode session remained read-only")
+                    finally:
+                        writer.close()
+                    connection.request("POST", "/api", '{"act":"load"}', headers)
+                    response = connection.getresponse()
+                    if json.loads(response.read()).get("writesEnabled") is not False:
+                        raise ValueError("Original read-only session changed permission")
+                finally:
+                    subprocess.run(["taskkill", "/PID", str(launch["pid"]), "/T", "/F"], check=True,
+                                   stdout=subprocess.DEVNULL, timeout=20)
             if tag_emails:
                 if real_native:
                     connection.request("POST", "/api", '{"act":"runtimeStatus"}', headers)
                     response = connection.getresponse()
                     health = json.loads(response.read())
-                    if response.status != 200 or health != dict(appVersion="0.4.0", cli=dict(state="connected"), adapter=dict(state="ready", version="0.4.0")):
+                    if response.status != 200 or health != dict(appVersion="0.5.0", cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.0")):
                         raise ValueError("The actual bundled adapter or doctor failed readiness")
                 check_email_api(connection, headers, fixture, invocations, profile / "synthetic.json")
                 if ui_output is not None:

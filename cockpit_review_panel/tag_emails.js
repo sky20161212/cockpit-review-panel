@@ -46,7 +46,7 @@ const tagEmailDialog = (() => {
  function onStartup() {
   if (startupHandled) return
   startupHandled = true
-  if (env.openTagEmails === true) open()
+  if (env.openTagEmails === true || requestedTagEmails) open()
  }
 
  function mayClean(item) {

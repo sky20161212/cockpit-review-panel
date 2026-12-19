@@ -29,6 +29,11 @@ LOGS = RUNTIME["HOME"] / "reauth-tags"
 class CheckError(Exception):
     """仅使用可公开的固定错误描述，不输出原始账号响应。"""
 
+    def __init__(self, message, *, stats=None, cleared=()):
+        super().__init__(message)
+        self.stats = stats
+        self.cleared = list(cleared)
+
 
 def require(value, message):
     if not value:
@@ -322,6 +327,17 @@ def compare(before, after, plan, applied):
     )
 
 
+def verify_after_metadata(meta, roster, selected, cleared_rows):
+    rows = meta["rows"]
+    by_id = {r["id"]: r for r in rows}
+    require(len(by_id) == len(rows) and set(by_id) == set(selected), "写后授权元数据名单不一致。")
+    require(all(by_id[i].get("tags") == roster[i]["tags"] for i in selected),
+            "写后原生标签与官方名册不一致。")
+    require(all(by_id[r["accountId"]].get("reauth_clear_candidate") is True
+                and by_id[r["accountId"]].get("requires_reauth") is False for r in cleared_rows),
+            "写后授权状态变化，请核对，不自动重试。")
+
+
 @contextmanager
 def operation_lock(directory):
     import msvcrt
@@ -354,31 +370,45 @@ class PanelEvidence:
     def __init__(self, root, privacy, tag=TAGS[0]):
         require(tag in TAGS, "不支持的授权标签。")
         self.pending_key = "pending" if tag == TAGS[0] else "pending_reimport"
+        self.checks_key = self.pending_key + "_checks"
         self.root, self.privacy = root, privacy
         self.path = root / "panel-state.bin"
         self.cleared = []
+        self.reconciled = 0
+        self.missing = 0
         self.data = {"failed": {}, "pending": []}
         if self.path.is_file():
             raw = self.path.read_bytes()
             require(raw.startswith(privacy["PREFIX"]), "授权检测记录未加密。")
             self.data = json.loads(privacy["unseal"](raw))
             require(
-                isinstance(self.data.get("failed"), dict)
+                isinstance(self.data, dict) and isinstance(self.data.get("failed"), dict)
                 and isinstance(self.data.get("pending"), list)
                 and isinstance(self.data.get("pending_reimport", []), list)
                 and all(type(g) is int and g >= 0 for g in self.data["failed"].values()),
                 "授权检测记录格式异常。",
             )
         self.data.setdefault(self.pending_key, [])
+        pending = self.data[self.pending_key]
+        require(all(isinstance(i, str) and re.fullmatch(r"codex_[0-9a-fA-F]{32}", i) for i in pending),
+                "未决授权记录身份异常。")
+        self.data[self.pending_key] = list(dict.fromkeys(pending))
+        checks = self.data.get(self.checks_key, {})
+        require(isinstance(checks, dict) and all(
+            i in pending and isinstance(entry, dict) and set(entry) == {"tags", "pool"}
+            and all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in entry.values())
+            for i, entry in checks.items()), "未决授权回读记录格式异常。")
 
-    def save(self):
+    def save(self, data=None):
+        data = self.data if data is None else data
         temporary = self.path.with_suffix("." + uuid.uuid4().hex + ".tmp")
         try:
             with temporary.open("xb") as stream:
-                stream.write(self.privacy["seal"](json.dumps(self.data).encode("utf8")))
+                stream.write(self.privacy["seal"](json.dumps(data).encode("utf8")))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
+            self.data = data
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -392,37 +422,123 @@ class PanelEvidence:
         self.save()
 
     def intent(self, plan):
-        self.data[self.pending_key].extend(r["accountId"] for r in plan["rows"])
-        self.save()
+        pending = self.data[self.pending_key]
+        staged = dict(self.data)
+        staged[self.pending_key] = list(dict.fromkeys([*pending, *(r["accountId"] for r in plan["rows"])]))
+        if "snapshotPool" in plan:
+            checks = dict(self.data.get(self.checks_key, {}))
+            pool_digest = snapshot_digest(plan["snapshotPool"])
+            for row in plan["rows"]:
+                checks[row["accountId"]] = dict(tags=snapshot_digest(row["after"]), pool=pool_digest)
+            staged[self.checks_key] = checks
+        staged[self.pending_key + "_revision"] = uuid.uuid4().hex
+        self.save(staged)
 
-    def verified(self, plan):
-        self.cleared = [r["accountId"] for r in plan["rows"]]
-        self.data[self.pending_key] = [i for i in self.data[self.pending_key] if i not in self.cleared]
-        self.save()
+    def resolve(self, cleared=(), absent=()):
+        cleared = list(cleared)
+        resolved = set(cleared) | set(absent)
+        if resolved:
+            staged = dict(self.data)
+            staged[self.pending_key] = [i for i in self.data[self.pending_key] if i not in resolved]
+            staged[self.checks_key] = {i: value for i, value in self.data.get(self.checks_key, {}).items()
+                                       if i not in resolved}
+            self.save(staged)
+            self.cleared = list(cleared)
+            self.reconciled = len(absent)
+
+    def scope(self, roster, tag):
+        pending = set(self.data[self.pending_key])
+        missing = pending.difference(roster)
+        absent = {i for i in pending.intersection(roster) if tag not in roster[i]["tags"]}
+        summary = dict(pending=len(pending), tagged=len(pending - missing - absent),
+                       absent=len(absent), missing=len(missing))
+        # Bind the confirmation to this intent, the complete official roster and ordered tags.
+        scope = [tag, sorted(pending), self.data.get(self.pending_key + "_revision"), roster]
+        guard = snapshot_digest(scope)
+        return summary, guard, absent
+
+    def confirmed_absences(self, absent, rows, pool):
+        checks = self.data.get(self.checks_key, {})
+        pool_digest = snapshot_digest(pool)
+        confirmed = set()
+        for row in rows:
+            i = row["id"]
+            if i not in absent or row["requires_reauth"] is not False or row["reauth_clear_candidate"] is not True:
+                continue
+            if i not in checks or (checks[i]["pool"] == pool_digest
+                                   and checks[i]["tags"] == snapshot_digest(row["tags"])):
+                confirmed.add(i)
+        return confirmed
 
 
-def execute_panel(cli, privacy, log_dir=LOGS, *, tag=TAGS[0], expected=None):
+def snapshot_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf8")).hexdigest()
+
+
+def preview_pending(cli, privacy, log_dir=LOGS, *, tag=TAGS[0]):
+    with operation_lock(log_dir):
+        monitor = PanelEvidence(log_dir, privacy, tag)
+        summary, guard, _ = monitor.scope(accounts(cli), tag)
+        return summary, guard
+
+
+def finish_readback(cli, directory, before, selected, removed, absent, pool, monitor):
+    """Resolve all intents against the same final native metadata and official roster."""
+    ids = list(selected) + sorted(absent)
+    path = directory / "ids.json"
+    if absent:
+        path = directory / "readback-ids.json"
+        write_json(path, ids)
+    meta = safe_metadata(native("read-meta", path))
+    after = accounts(cli)
+    compare(before, after, {"rows": removed}, True)
+    verify_after_metadata(meta, after, ids, removed)
+    require(native("read-pool") == pool, "运行期间服务配置变化，请先核对。")
+    write_json(directory / "after-metadata.json", meta)
+    if monitor:
+        confirmed = monitor.confirmed_absences(absent, meta["rows"], pool)
+        monitor.observe(meta)
+        monitor.resolve((row["accountId"] for row in removed), confirmed)
+
+
+def execute_panel(cli, privacy, log_dir=LOGS, *, tag=TAGS[0], expected=None, retry_pending=False):
     """仅从已确认同步的入口调用。只返回计数和本轮已回读的内部匹配列表。"""
     with operation_lock(log_dir), tempfile.TemporaryDirectory(prefix="reauth-check-") as scratch:
         require(tag == TAGS[0] or expected, "请先确认单独清理的目标范围。")
         monitor = PanelEvidence(log_dir, privacy, tag)
-        options = argparse.Namespace(cli=cli, tag=tag, apply=True, log_dir=Path(scratch), expected=expected)
+        initial_pending = len(monitor.data[monitor.pending_key])
+        options = argparse.Namespace(cli=cli, tag=tag, apply=True, log_dir=Path(scratch), expected=expected,
+                                     retry_pending=retry_pending)
         report, code = execute_locked(options, monitor)
-        require(not code and report["成功"], "授权检测未完成，需核对当前标签。")
         reasons = report.get("保留原因", {})
         pending = len(monitor.data[monitor.pending_key])
+        required, unverified = reasons.get("仍需重新授权", 0), reasons.get("恢复证据不足", 0)
         stats = dict(
-            checked=report["检测账号"] + pending,
-            cleared=report["已移除"],
-            stillRequired=reasons.get("仍需重新授权", 0),
-            unverified=reasons.get("恢复证据不足", 0),
+            cleared=len(monitor.cleared),
+            stillRequired=0 if retry_pending else required,
+            unverified=0 if retry_pending else unverified,
             pending=pending,
+            pendingRequired=required if retry_pending else 0,
+            pendingUnverified=unverified if retry_pending else 0,
+            reconciled=monitor.reconciled,
+            missing=monitor.missing,
         )
-        require(
-            stats["checked"] == stats["cleared"] + stats["stillRequired"] + stats["unverified"] + pending
-            and stats["cleared"] == len(monitor.cleared),
-            "授权检测计数不一致。",
-        )
+        stats["checked"] = initial_pending - monitor.reconciled
+        if not retry_pending:
+            stats["checked"] += report.get("已核验元数据", 0)
+        if code or not report["成功"]:
+            partial = None
+            if "已核验元数据" in report:
+                partial = {k: stats[k] for k in ("checked", "cleared", "pending")}
+                if stats["checked"] == stats["cleared"] + required + unverified + pending and not retry_pending:
+                    partial.update(stillRequired=required, unverified=unverified)
+            elif report.get("范围已核验") and pending:
+                partial = {"pending": pending}
+            raise CheckError(report.get("错误", "授权检测未完成，需核对当前标签。"),
+                             stats=partial, cleared=monitor.cleared)
+        classified = sum(stats[k] for k in ("cleared", "stillRequired", "unverified", "pending"))
+        require(stats["checked"] == classified and stats["cleared"] == report["已移除"],
+                "授权检测计数不一致。")
         return stats, monitor.cleared
 
 
@@ -443,35 +559,49 @@ def execute_locked(args, monitor=None):
         "日志目录": str(directory),
     }
     plan, before = None, None
+    absent = set()
+    write_started = False
     try:
         before = accounts(args.cli)
-        selected = select(before, args.tag)
-        if getattr(args, "expected", None) is not None:
+        retry_pending = getattr(args, "retry_pending", False)
+        if retry_pending:
+            require(monitor is not None, "未决授权记录不可用。")
+            selected = select({i: before[i] for i in monitor.data[monitor.pending_key] if i in before},
+                              args.tag)
+        else:
+            selected = select(before, args.tag)
+        if not retry_pending and getattr(args, "expected", None) is not None:
             require({key: frozenset(tags) for key, tags in selected.items()} == args.expected,
                     "待核验的成员或标签已变化，请刷新预览。")
         if monitor:
-            # 未决写入先回读；仍带标签的目标单独保留，绝不自动重放。
-            pending_key = monitor.pending_key
-            monitor.data[pending_key] = [i for i in monitor.data[pending_key] if i in selected]
-            for identifier in monitor.data[pending_key]:
-                selected.pop(identifier)
-            monitor.save()
+            summary, guard, absent = monitor.scope(before, args.tag)
+            monitor.missing = summary["missing"]
+            if retry_pending:
+                require(guard == args.expected, "未决记录、账号名单或标签已变化，请刷新预览。")
+            else:
+                for identifier in monitor.data[monitor.pending_key]:
+                    selected.pop(identifier, None)
+        report["范围已核验"] = True
+        report["检测账号"] = len(selected)
+        write_json(directory / "ids.json", list(selected))
+        if not selected:
+            if monitor and absent:
+                pool = safe_pool(native("read-pool"))
+                finish_readback(args.cli, directory, before, selected, [], absent, pool, monitor)
+            report.update({"成功": True, "说明": "当前没有该标签下的账号。"})
+            return report, 0
         failures = observed_failures(monitor.root if monitor else args.log_dir, selected)
         if monitor:
             for identifier, generation in monitor.data["failed"].items():
                 if identifier in selected:
                     prior = failures.setdefault(identifier, {})
                     prior["generation"] = max(prior.get("generation", -1), generation)
-        report["检测账号"] = len(selected)
-        write_json(directory / "ids.json", list(selected))
-        if not selected:
-            report.update({"成功": True, "说明": "当前没有该标签下的账号。"})
-            return report, 0
         pool = safe_pool(native("read-pool"))
         meta = safe_metadata(native("read-meta", directory / "ids.json"))
         # 不保存邮箱、令牌、凭据或原始错误文本；失效代数供后续再次运行时比较。
         write_json(directory / "metadata.json", meta)
         plan, reasons = make_plan(selected, meta, pool, args.tag, failures)
+        report["已核验元数据"] = len(selected)
         if monitor:
             monitor.observe(meta)
         refreshed, refresh_receipts = refresh_unproven(args.cli, meta, plan) if args.apply else ({}, [])
@@ -480,6 +610,11 @@ def execute_locked(args, monitor=None):
             write_json(directory / "quota-refresh.json", {"results": refresh_receipts})
             meta = safe_metadata(native("read-meta", directory / "ids.json"))
             write_json(directory / "refresh-metadata.json", meta)
+            if monitor:
+                for identifier in selected:
+                    if identifier in monitor.data["failed"]:
+                        prior = failures.setdefault(identifier, {})
+                        prior["generation"] = max(prior.get("generation", -1), monitor.data["failed"][identifier])
             plan, reasons = make_plan(selected, meta, pool, args.tag, failures, refreshed)
             if monitor:
                 monitor.observe(meta)
@@ -490,9 +625,15 @@ def execute_locked(args, monitor=None):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         report["计划SHA256"] = digest
         if count:
+            if args.apply:
+                current = accounts(args.cli)
+                compare(before, current, plan, False)
+                if retry_pending:
+                    require(monitor.scope(current, args.tag)[1] == args.expected,
+                            "写前账号范围已变化，请刷新预览。")
+                require(native("read-pool") == pool, "写前服务配置已变化，请重新评估。")
             native("verify-reauth", path, digest, "0")
             if args.apply:
-                report["写入已尝试"] = True
                 write_json(
                     directory / "write-attempt.json",
                     {
@@ -503,26 +644,13 @@ def execute_locked(args, monitor=None):
                 )
                 if monitor:
                     monitor.intent(plan)
+                report["写入已尝试"] = write_started = True
                 native("clear-reauth", path, digest, str(count))
-        after = accounts(args.cli)
-        compare(before, after, plan, args.apply)
-        require(native("read-pool") == pool, "运行期间服务配置变化，请核对；本脚本未修改 API 配置。")
-        after_meta = safe_metadata(native("read-meta", directory / "ids.json"))
-        write_json(directory / "after-metadata.json", after_meta)
-        if monitor:
-            monitor.observe(after_meta)
+                write_started = False
+        finish_readback(args.cli, directory, before, selected, plan["rows"] if args.apply else [],
+                        absent, pool, monitor)
         if args.apply and count:
-            by_id = {row["id"]: row for row in after_meta["rows"]}
-            require(
-                all(
-                    by_id.get(row["accountId"], {}).get("reauth_clear_candidate") is True
-                    for row in plan["rows"]
-                ),
-                "写后授权状态变化，请核对，不自动重试。",
-            )
             report["已移除"] = count
-            if monitor:
-                monitor.verified(plan)
         report.update({"成功": True, "说明": "仅处理目标标签；其他账号标签与 API 设置回读一致。"})
         return report, 0
     except CheckError as error:
@@ -537,12 +665,17 @@ def execute_locked(args, monitor=None):
             try:
                 current = accounts(args.cli)
                 removed = [
-                    row["row"]
+                    row
                     for row in plan["rows"]
                     if current.get(row["accountId"], {}).get("tags") == row["after"]
                 ]
-                report.update({"回读已符合行号": removed})
-            except CheckError:
+                report.update({"回读已符合行号": [row["row"] for row in removed]})
+                # A native batch can stop after committing a prefix. Certify those rows
+                # only if the entire official roster, the service and native readback agree.
+                if monitor and write_started and removed:
+                    finish_readback(args.cli, directory, before, selected, removed, absent, pool, monitor)
+                    report["已移除"] = len(removed)
+            except (CheckError, OSError, ValueError, KeyError, TypeError):
                 report["写入结果待核实"] = True
         return report, 1
     except (OSError, ValueError, KeyError, TypeError):
@@ -552,7 +685,8 @@ def execute_locked(args, monitor=None):
         report["写入结果待核实"] = report["写入已尝试"]
         return report, 1
     finally:
-        write_json(directory / "result.json", report)
+        if monitor is None:
+            write_json(directory / "result.json", report)
 
 
 def self_test():

@@ -238,9 +238,11 @@ def apply_selected(ctx, args, progress, origin="selected"):
                 verify=verified,
             ),
         )
+        readback_verified = False
         try:
             receipt = _receipt(ctx, path, sha, count, apply=True)
             after = _verify_after(ctx, before, selected_rows, pool)
+            readback_verified = True
             write(ctx["HOME"] / "baseline.json", after)
             write(
                 folder / "applied.json",
@@ -255,7 +257,11 @@ def apply_selected(ctx, args, progress, origin="selected"):
             )
         except Exception as exc:
             raise ctx["Problem"](
-                "写入未完整核验，可能已有部分标签更新。请重新评估核对，切勿直接重试。"
+                "标签已回读核验，但保存回执失败。" if readback_verified else
+                "写入未完整核验，可能已有部分标签更新。请重新评估核对，切勿直接重试。",
+                "receipt_failed" if readback_verified else "write_pending",
+                stage="receipt" if readback_verified else "labels",
+                stats={"synced": count, "labelsPending": 0} if readback_verified else {"labelsPending": count},
             ) from exc
     return f"已写入并回读核对 {count} 个勾选账号。"
 

@@ -58,6 +58,8 @@ jobs:
           python -X utf8 -B -c "import unittest,sys; suite=unittest.defaultTestLoader.discover('tests',pattern='test*.py'); assert suite.countTestCases()>0, 'No synthetic tests found'; sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X utf8 -B cockpit-review-panel.py self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/schedule-ui.test.cjs
       - name: Build and exercise the independent native adapter
         shell: pwsh
         run: |

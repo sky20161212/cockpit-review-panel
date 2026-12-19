@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
 HOME = Path(os.environ.get("COCKPIT_REVIEW_HOME", LOCAL / "CockpitReviewPanel" / "data"))
 PROGRAM_FILES = Path(os.environ.get("ProgramFiles", "C:/Program Files"))

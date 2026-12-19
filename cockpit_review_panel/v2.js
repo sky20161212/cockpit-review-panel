@@ -1,6 +1,6 @@
 // V2 view state. Never persist the identity toggle, the selection or a confirmed export.
 let env={},selected=new Set(),checkedPlan=[],rangeDays=1,modelMode='recent',modelSearch='',effortFilter='',modelFocus=-1,showIssues=false
-let lastRules=null,currentSchedule=null,exportSets={},batches=[],journalItem=null
+let lastRules=null,currentSchedule=null,exportSets={},batches=[],journalItem=null,pendingRecoveryNonce=null
 Object.assign(groups,{lowFloor:"池内五小时下限不足 20%",cleared:'上次已恢复清标',newAuth:'本轮新增授权标签',checkAuth:'恢复待核验',unused5:'池内近 5h 无请求',idle5:'满额且近 5h 未用',traffic5:'近 5h 有请求',idleSafe:'可关注的闲置账号',models:'分档异常',recentZero:'近 5h 无首发',no24:'近 24h 无请求',recoverable:'恢复待清标'})
 const baseCriteria={shortMin:20,sampleMin:50,normalMax:2,allMax:3,hitMax:5,retestAt:5,holdAt:10,holdHit:20}
 const confTone={'无样本':'muted','不足':'amber','一般':'blue','充足':'green'}
@@ -134,11 +134,11 @@ function authPage(){
  const counters='<section class="stats">'+stat('当前需重新授权',a.length,'池内 '+a.filter(r=>r.member).length+' · 池外 '+a.filter(r=>!r.member).length,'key','red')+stat('已恢复并清标',fmt(rec?.cleared),rec?'上次核验 '+fmt(rec.checked)+' 个带标签账号':'暂无检测记录','ok')+stat('恢复待核实',pending,'其中 '+unverified+' 个尚缺恢复证据','clock','amber')+stat('授权标签待补',sync.length,'已检测到异常，尚未标记','tag','blue')+'</section>'
  const meta=rec?(rec.source==='scheduled'?'定时':'手动')+'检测于 '+rec.at+'　·　原有 '+fmt(rec.checked)+' 个，清除 '+fmt(rec.cleared)+' 个，仍需授权 '+fmt(rec.stillRequired)+' 个，证据不足 '+fmt(rec.unverified)+' 个'+(rec.pending?'，写入待核实 '+fmt(rec.pending)+' 个':'')+(added!=null?'。本轮另补标 '+fmt(added)+' 个。':'。'):'这份快照没有授权恢复检测记录。'
  const common='确认恢复后移除“需要重新授权”，按现有规则重新评级。证据不足时保留标签。自定义标签和“需要重新导入”不变。'
- const controls=offline?'':!env.writesEnabled?badge('仅检测，不清标'):latest?btn('checkRecovery','立即检测并同步全部标签','refresh','btn primary tiny'):btn('latest','回到最新评估','next','textbtn')
+ const controls=offline?'':!env.writesEnabled?badge('仅检测，不清标'):latest?btn('checkRecovery','立即检测并同步全部标签','refresh','btn primary tiny')+btn('pendingPreview','核对未完成清标','info','btn tiny'):btn('latest','回到最新评估','next','textbtn')
  const nav=[['auth','需授权',a.length],['cleared','已清标',rs.filter(r=>r.lastCleared).length],['newAuth','新补标',rs.filter(r=>r.lastAdded).length],['checkAuth','待核实',pending]].map(([g,title,n])=>btn('authFilter:'+g,title+' '+n,'','btn tiny'+(filters.g===g?' primary':''),n?'':'disabled')).join('')
  const status=offline?badge('离线快照'):!latest?badge('历史快照'):'<span id="detectionStatus">'+badge('核对定时计划中')+'</span>'
  const body='<div class="body"><div id="recoveryResult">'+esc(meta)+'</div><p>'+esc(common)+'</p><div class="actions" style="flex-wrap:wrap;justify-content:flex-start">'+nav+btn('reset','全部记录','','textbtn')+'</div>'+(!offline&&latest&&env.recoveryEnabled?'<div id="liveRecovery" aria-live="polite" class="sub" style="margin-top:12px">正在读取本机授权状态…</div>':'')+'</div>'
- return counters+card('授权恢复检测',body,'<div class="actions" style="flex-wrap:wrap">'+status+controls+'</div>','section')+(rec?.pending?note('上次清标结果仍待核实，已跳过相关账号，未重复写入。','amber'):'')+listCard('授权与额度核验记录')
+ return counters+card('授权恢复检测',body,'<div class="actions" style="flex-wrap:wrap">'+status+controls+'</div>','section')+(rec?.pending?note('上次清标结果仍待核实。点击“核对未完成清标”，按最新状态预览并确认后继续。','amber'):'')+listCard('授权与额度核验记录')
 }
 let probeRunning=false,probeLast=0
 async function probeRecovery(){
@@ -170,7 +170,7 @@ async function showDetectionStatus(){
  if(!el)return
  try{
   const s=await api('scheduleStatus')
-  el.innerHTML=!env.recoveryEnabled||!s.available||s.error?badge('自动检测待核实','amber'):s.enabled&&s.syncLabels?badge('每 '+fmt(s.hours)+' 小时自动检测','green'):badge('自动清标已关闭')
+  el.innerHTML=!env.recoveryEnabled||!s.available||s.error?badge('自动检测待核实','amber'):s.enabled&&s.syncLabels?badge(s.recoveryMinutes?'每 '+fmt(s.recoveryMinutes)+' 分钟核验授权':'每 '+fmt(s.hours)+' 小时自动检测','green'):badge('自动清标已关闭')
  }catch{el.innerHTML=badge('计划状态待核实','amber')}
 }
 function statusStrip(r){
@@ -230,11 +230,15 @@ async function showSchedule(){
   const s=currentSchedule=await api('scheduleStatus')
   if(!$('schedule'))return
   const txt=s.last?`<p>最近执行　${esc(s.last.at)} · ${esc({completed:'已完成',failed:'失败',busy:'跳过占用'}[s.last.status]||'待检查')}<br>需授权 ${fmt(s.last.auth)}，分档异常 ${fmt(s.last.modelAlerts)}，24 小时内到期 ${fmt(s.last.expiring)}。${s.last.synced==null?'':'同步标签 '+fmt(s.last.synced)+' 个。'}${s.last.floorPending?'五小时下限低于 20% 的账号有 '+fmt(s.last.floorPending)+' 个，仅提示，不修改配置。':''}${s.last.reauthChecked==null?'':'核验授权 '+fmt(s.last.reauthChecked)+' 个，清标 '+fmt(s.last.reauthCleared)+' 个，证据不足 '+fmt(s.last.reauthUnverified)+' 个。'}</p>`:'<p>暂无后台评估记录。</p>'
+  const stageNames={authorization:'授权核验',assessment:'评估采集',labels:'标签写入',readback:'写后复核',receipt:'保存回执',recovery:'授权恢复',quota:'额度核验'}
+  const detail=r=>r&&r.status==='failed'?note('失败阶段：'+(stageNames[r.stage]||'后台运行')+' · '+(r.code||'operation_failed')+(r.reauthCleared?'；已确认清标 '+r.reauthCleared+' 个':'')+(r.synced?'；已回读评级 '+r.synced+' 个':'')+(r.labelsPending?'；标签写入待核实 '+r.labelsPending+' 个':'')+(r.reauthPending?'；清标待核实 '+r.reauthPending+' 个':''),'amber'):''
+  const timing=`<p>下次完整评估　${esc(s.nextRunAt||'未安排')}<br>最近成功　${esc(s.lastSuccessAt||'暂无')}</p>`+(s.syncLabels?`<p>授权轻量核验　${s.recoveryMinutes?'每 '+fmt(s.recoveryMinutes)+' 分钟':'保存设置后启用'}<br>下次核验　${esc(s.nextRecoveryAt||'待安排')}</p>`:'')
+  const quick=s.quick?`<p>最近授权核验　${esc(s.quick.at)} · ${esc({completed:'已完成',failed:'失败',busy:'跳过占用'}[s.quick.status]||'待检查')}<br>核验 ${fmt(s.quick.reauthChecked)}，清标 ${fmt(s.quick.reauthCleared)}，待核实 ${fmt(s.quick.reauthPending)}。</p>`:''
   $('schedule').innerHTML=`<div class="flex"><span>执行间隔</span>${badge(!s.available?'状态待核实':s.enabled?'已开启':'已关闭',s.enabled?'green':'muted')}</div>
    <select id="hours" aria-label="评估间隔" ${s.available?'':'disabled'}>${[0,1,3,6,12,24].map(k=>`<option value="${k}" ${k===(s.enabled?s.hours:0)?'selected':''}>${k?'每 '+k+' 小时':'关闭定时评估'}</option>`).join('')}</select>
    <label class="checkLine"><input id="notify" type="checkbox" ${s.notify?'checked':''} ${s.enabled?'':'disabled'}>有异常时发送本机匿名提醒</label>
    <label class="checkLine"><input id="syncScheduled" type="checkbox" ${s.syncLabels?'checked':''} ${s.enabled&&env.writesEnabled?'':'disabled'}>每次定时评估同步六类标签（需开启写入）</label>
-   <p>当前用户登录时由 Windows 运行，不发送模型请求。关闭同步时仅生成评估。已开启的同步计划会持续生效，直至在本页关闭。同步时可能通过 Cockpit 刷新额度以核验授权，确认后清除“需要重新授权”，再同步评级并逐户回读。证据不足时保留原标签。</p>${txt}${s.error?note(s.error,'amber'):''}<div class="right">${btn('schedulePreview','确认设置','','btn tiny',s.available?'':'disabled')}</div>`
+   <p>当前用户登录时由 Windows 运行。错过定时点后恢复运行时补一轮，不唤醒电脑。开启同步后，每 5 分钟轻量核验授权；完整评估仍按所选间隔执行。确认恢复才清标并重新评级，证据不足保留。只读窗口调整间隔或提醒会保留原有同步状态。</p>${timing}${txt}${detail(s.last)}${quick}${detail(s.quick)}${s.error?note(s.error,'amber'):''}<div class="right">${btn('schedulePreview','确认设置','','btn tiny',s.available?'':'disabled')}</div>`
  }catch(e){if($('schedule'))$('schedule').textContent='计划状态暂时不可用，请稍后重试。'}
 }
 function rulePreview(){
@@ -249,10 +253,19 @@ function rulePreview(){
  lastRules=v;modal('确认新的评估规则',kv(changes)+'<p>保存后立即按新规则生成只读快照。原有标签和服务配置保持不变。</p>',btn('close','取消')+btn('saveRules','保存并重新评估','','btn primary'))
 }
 function schedulePreview(){
- const hours=Number($('hours').value),notifyFlag=hours>0&&$('notify').checked,sync=hours>0&&env.writesEnabled&&$('syncScheduled').checked
- if(hours===(currentSchedule.enabled?currentSchedule.hours:0)&&notifyFlag===!!currentSchedule.notify&&sync===!!currentSchedule.syncLabels)return notify('评估计划没有变化。')
+ const hours=Number($('hours').value),notifyFlag=hours>0&&$('notify').checked,sync=hours===0?false:env.writesEnabled?$('syncScheduled').checked:null
+ const effectiveSync=sync===null?!!currentSchedule.syncLabels:sync
+ if(hours===(currentSchedule.enabled?currentSchedule.hours:0)&&notifyFlag===!!currentSchedule.notify&&effectiveSync===!!currentSchedule.syncLabels&&(!hours||currentSchedule.managedCadence))return notify('评估计划没有变化。')
  currentSchedule.pending={hours,notify:notifyFlag,syncLabels:sync,confirm:'set-reviewed-schedule',confirmLabels:sync?'sync-all-reviewed-labels':''}
- modal('确认本机定时评估',`<p>${hours?'每 '+hours+' 小时执行一次'+(sync?'评估并同步全部订阅账号的六类管理标签。':'只读评估。')+(notifyFlag?'异常时仅显示匿名计数。':'不发送系统提醒。'):'停用并移除本面板创建的定时评估任务。'}</p><p>${sync?'仅在确认恢复时清除“需要重新授权”，保留自定义标签和“需要重新导入”。部分变更不能自动回滚。':'不会写入标签。'}五小时与周下限、路由和成员保持不变。</p>`,btn('close','取消')+btn('saveSchedule','确认设置','','btn primary'))
+ modal('确认本机定时评估',`<p>${hours?'每 '+hours+' 小时执行一次'+(effectiveSync?'评估并同步全部订阅账号的六类管理标签，另每 5 分钟核验授权恢复。':'只读评估。')+(notifyFlag?'异常时仅显示匿名计数。':'不发送系统提醒。'):'停用并移除本面板创建的定时评估任务。'}</p><p>${sync===null?'保留已保存的标签同步状态。':''}${effectiveSync?'仅在确认恢复时清除“需要重新授权”，保留自定义标签和“需要重新导入”。部分变更不能自动回滚。':'不会写入标签。'}五小时与周下限、路由和成员保持不变。</p>`,btn('close','取消')+btn('saveSchedule','确认设置','','btn primary'))
+}
+
+async function previewPendingRecovery(){
+ pendingRecoveryNonce=null
+ const s=await api('pendingPreview')
+ if(!s.pending)return notify('没有未完成的授权清标记录。')
+ pendingRecoveryNonce=s.nonce
+ modal('核对未完成清标',kv([['待核实记录',s.pending],['仍带目标标签',s.tagged],['标签已消失',s.absent],['当前名册缺失',s.missing]])+'<p>确认后重新读取当前标签和授权证据，只对确认恢复的账号生成新计划。证据不足或名册缺失者继续保留待核实状态。</p>',btn('close','取消')+btn('pendingResolve','确认重新核验','','btn primary'))
 }
 
 async function journal(){
@@ -280,6 +293,8 @@ async function extraAction(act,v,t){
  case 'probeChanges':go('auth',{g:'probeChange'});break
  case 'authFilter':go('auth',{g:v});break
  case 'checkRecovery':if(hs[0]?.id===d.id)confirmSync();break
+ case 'pendingPreview':await previewPendingRecovery();break
+ case 'pendingResolve':{const nonce=pendingRecoveryNonce;pendingRecoveryNonce=null;$('modal').close();if(nonce)await start('pendingResolve',{nonce,confirm:'recheck-pending-recovery'});break}
  case 'syncLabels':go('labels',{g:'unsynced'});break
  case 'journal':await journal();break
  case 'batch':batchInfo(+v);break
@@ -298,7 +313,7 @@ document.addEventListener('change',e=>{
  if(t.id==='pickAll')bulkSelect(t.checked)
  if(t.dataset.key){if(t.checked)selected.add(t.dataset.key);else selected.delete(t.dataset.key);const a=filterRows();selectionBar(a);syncChecks(a)}
  if(t.id==='undoCheck')$('undo').disabled=!t.checked
- if(t.id==='hours')for(const id of ['notify','syncScheduled']){$(id).disabled=t.value==='0'||(id==='syncScheduled'&&!env.writesEnabled);if($(id).disabled)$(id).checked=false}
+ if(t.id==='hours')for(const id of ['notify','syncScheduled']){$(id).disabled=t.value==='0'||(id==='syncScheduled'&&!env.writesEnabled);if(t.value==='0')$(id).checked=false;else if(id==='syncScheduled'&&!env.writesEnabled)$(id).checked=!!currentSchedule.syncLabels}
  if(t.id==='effort'){effortFilter=t.value;modelFocus=-1;draw()}
  if(t.id==='issues'){showIssues=t.checked;modelFocus=-1;draw()}
 })

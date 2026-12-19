@@ -19,6 +19,7 @@ const names={home:'账号总览',accounts:'账号明细',models:'模型诊断',a
 const desc={available:'缓存有效',stale:'缓存过期',failed:'读取失败',unavailable:'无有效数据'}
 const label=(t)=>badge(t,tone(t)),qtime=s=>s?s.slice(5,16):'—',sumText=(a,b)=>a+' / '+b
 let key='',d=null,hs=[],rs=[],m=[],active='home',show=false,metric='n',page=1,filters={},order='',descend=true,working=false,dl='',timer=null
+const requestedTagEmails=!offline&&new URLSearchParams(location.search).get('open')==='tag-emails'
 if(!offline){key=location.hash.slice(1)||sessionStorage.getItem('panel');if(key){sessionStorage.setItem('panel',key);history.replaceState(null,'',location.pathname)}}
 const mask=r=>r?.email||'未知账号'
 const notify=(msg,err=false,persist=false,duration=err?9000:4500)=>{clearTimeout(timer);$('toast').className=err?'error':'';$('toast').hidden=false;$('toast').innerHTML=(working?'<i class="spin"></i>':'')+esc(msg);if(!persist)timer=setTimeout(()=>$('toast').hidden=true,duration)}
@@ -46,7 +47,7 @@ async function start(act,args={}){
    working=false
    if(s.error)throw Error(s.error)
    if(s.filename){dl=s.filename;await download();notify(s.result);break}
-   resetScope();active=act==='reviewSync'&&active==='auth'?'auth':['review','reviewSync'].includes(act)?'home':['schedule','criteria'].includes(act)?'settings':'labels';await load();notify(s.result);break
+   resetScope();active=act==='pendingResolve'||act==='reviewSync'&&active==='auth'?'auth':['review','reviewSync'].includes(act)?'home':['schedule','criteria'].includes(act)?'settings':'labels';await load();notify(s.result);break
   }
  }catch(e){working=false;notify(e.message,true)}
 }
@@ -59,7 +60,7 @@ function head(){
  $('nav').innerHTML=Object.entries(indexNames).map(([k,t])=>btn('nav:'+k,t,'',active===k?'active':'',active===k?'aria-current="page"':'')).join('')
  $('local').innerHTML=`<span><i class="dot ${offline?'gray':''}"></i>${offline?(d?.demo?'合成数据演示':'脱敏快照'):env.writesEnabled?'允许标签写入':'本机只读'}</span>`+(offline||!d?'':btn('eye',show?'隐藏身份':'显示身份',show?'hide':'eye',''))
  let sub=!d?'评估仅使用本机保存的额度、订阅和请求元数据。':`${offline?'离线报告':hs[0]?.id===d.id?'最近评估':'历史评估'}　${esc(d.at)}　·　北京时间`
- let tools=offline?'':btn('runtimeStatus','检查环境','info')+(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):'')
+ let tools=offline?'':btn('runtimeStatus','检查环境','info')+(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):btn('enableWrite','开启标签写入','key','btn'))
  return `<div class="bar"><div><h1>${names[active]}</h1><div class="sub">${sub}</div></div><div class="actions">${tools}</div></div>`
 }
 const soon=r=>['24 小时内','1–3 天','3–7 天'].includes(r.expiry),low=r=>r.member&&r.status==='available'&&r.w!=null&&r.w<=10
@@ -267,6 +268,8 @@ document.addEventListener('click',async e=>{
    case 'nav':go(v,v==='labels'&&rs.some(r=>r.change)?{g:'change'}:{});break
    case 'runtimeStatus':await checkRuntime();break
    case 'runtimeRefresh':if($('modal').open)await refreshRuntime();break
+   case 'enableWrite':modal('开启标签写入','<p>将打开允许写入的面板。手动同步和清理仍需确认；定时同步沿用已保存的设置。</p>',btn('close','取消')+btn('confirmWrite','打开允许写入的面板','','btn primary'));break
+   case 'confirmWrite':$('modal').close();await api('enableWrite',{confirm:'open-write-session'});notify('已请求打开允许写入的面板，请使用新打开的页面。');break
    case 'review':await start('review');break
    case 'reviewSync':confirmSync();break
    case 'confirmSync':if(!offline&&env.writesEnabled){$('modal').close();await start('reviewSync',{confirm:'sync-all-reviewed-labels'})}break
