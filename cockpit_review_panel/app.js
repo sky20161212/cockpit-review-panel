@@ -60,7 +60,8 @@ function head(){
  $('nav').innerHTML=Object.entries(indexNames).map(([k,t])=>btn('nav:'+k,t,'',active===k?'active':'',active===k?'aria-current="page"':'')).join('')
  $('local').innerHTML=`<span><i class="dot ${offline?'gray':''}"></i>${offline?(d?.demo?'合成数据演示':'脱敏快照'):env.writesEnabled?'允许标签写入':'本机只读'}</span>`+(offline||!d?'':btn('eye',show?'隐藏身份':'显示身份',show?'hide':'eye',''))
  let sub=!d?'评估仅使用本机保存的额度、订阅和请求元数据。':`${offline?'离线报告':hs[0]?.id===d.id?'最近评估':'历史评估'}　${esc(d.at)}　·　北京时间`
- let tools=offline?'':btn('runtimeStatus','检查环境','info')+(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):btn('enableWrite','开启标签写入','key','btn'))
+ const login=btn('reauthOpen','登录与补授权','key','btn',offline||d?.demo?'disabled title="仅可从本机评估台使用"':'')
+ let tools=offline?login:btn('runtimeStatus','检查环境','info')+(d?btn('export','导出 Excel','down'):'')+(d?.demo?'':btn('tagEmails','按标签导出邮箱','tag'))+login+btn('review','只读评估','refresh','btn primary')+(env.writesEnabled?btn('reviewSync','评估并同步标签','tag','btn'):btn('enableWrite','开启标签写入','key','btn'))
  return `<div class="bar"><div><h1>${names[active]}</h1><div class="sub">${sub}</div></div><div class="actions">${tools}</div></div>`
 }
 const soon=r=>['24 小时内','1–3 天','3–7 天'].includes(r.expiry),low=r=>r.member&&r.status==='available'&&r.w!=null&&r.w<=10
@@ -262,6 +263,7 @@ document.addEventListener('click',async e=>{
  const [act,v]=a.split(':')
  try{
   if(working&&!['close','readme'].includes(act))return
+  if(reauthDialog.actions.has(act)){await reauthDialog.run(act);return}
   if(tagEmailDialog.actions.has(act)){await tagEmailDialog.run(act);return}
   if(await extraAction(act,v,t))return
   switch(act){
@@ -288,7 +290,7 @@ document.addEventListener('click',async e=>{
    case 'latest':case 'history':resetScope();active='home';await load(v);window.scrollTo(0,0);break
    case 'confirm':confirmLabels();break
    case 'apply':if($('consent')?.checked&&d.canApply){$('modal').close();await start('apply',{id:d.id,sha:d.planSha,count:checkedPlan.length,keys:checkedPlan,confirm:'apply-reviewed-labels'})}break
-   case 'close':$('modal').close();break
+   case 'close':$('modal').close();reauthDialog.discard();break
    case 'readme':readme();break
   }
  }catch(e){notify(e.message,true)}

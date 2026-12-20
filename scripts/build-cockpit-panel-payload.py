@@ -33,6 +33,16 @@ PACKAGES = {
         "lxml-6.2.1-cp313-cp313-win_amd64.whl",
         "312dcab1b25318de631490c7ba849bf4fcaa93715a3f79ac1ef05c4f2835a368",
     ),
+    "playwright-1.66.1-py3-none-win_amd64.whl": (
+        "https://files.pythonhosted.org/packages/87/ce/8e0ad92509795caa7114e1111afeb4b50ed78d3fbf7481b83c38044663a3/"
+        "playwright-1.66.1-py3-none-win_amd64.whl",
+        "da81808829484d9986f571d8cf85781d12e9d747e44a77c2bc2abd5ae13e31db",
+    ),
+    "greenlet-3.5.6-cp313-cp313-win_amd64.whl": (
+        "https://files.pythonhosted.org/packages/86/da/b7669b09586365654083a62bd0724cf06cb74bd5085a15cdd161271f992f/"
+        "greenlet-3.5.6-cp313-cp313-win_amd64.whl",
+        "5b602b4201b965a8354d74e232364a66ff243dd142e350d035f46169bb36e13d",
+    ),
 }
 REQUIRED = ("LICENSE", "cockpit-review-panel.py", "demo-cockpit-review.py")
 ASSET_TYPES = {".py", ".css", ".js", ".html", ".svg", ".png", ".woff", ".woff2", ".ico"}
@@ -80,13 +90,14 @@ def copy_source(repo, stage, relative):
 
 def wheel_member(name):
     parts = name.lower().split("/")
-    if ".dist-info" in parts[0]:
+    # Keep the complete Playwright driver and its bundled notices.
+    if parts[0].endswith(".dist-info") or parts[0] == "playwright":
         return True
     if any(p in {"tests", "test", "demos", "demo", "__pycache__"} for p in parts[:-1]):
         return False
     if parts[-1].startswith("test") and parts[-1].endswith(".py"):
         return False
-    return parts[0] in {"lxml", "win32", "win32com", "win32comext", "pythoncom.py", "pywin32_system32"}
+    return parts[0] in {"greenlet", "lxml", "win32", "win32com", "win32comext", "pythoncom.py", "pywin32_system32"}
 
 
 def install_runtime(stage, downloads):
@@ -117,16 +128,37 @@ def install_runtime(stage, downloads):
         site / "pywin32-312.dist-info/licenses/win32/License.txt",
         site / "lxml-6.2.1.dist-info/licenses/LICENSE.txt",
         site / "lxml-6.2.1.dist-info/licenses/LICENSES.txt",
+        site / "playwright-1.66.1.dist-info/licenses/LICENSE",
+        site / "playwright/driver/LICENSE",
+        site / "playwright/driver/package/LICENSE",
+        site / "playwright/driver/package/NOTICE",
+        site / "playwright/driver/package/ThirdPartyNotices.txt",
+        site / "greenlet-3.5.6.dist-info/licenses/LICENSE",
+        site / "greenlet-3.5.6.dist-info/licenses/LICENSE.PSF",
     ]
     if not all(path.is_file() and path.stat().st_size > 0 for path in required):
         raise ValueError("Missing a required third-party license")
     probe = (
         "import sys, struct, sqlite3, win32crypt, win32api, win32com.client, "
-        "win32event, win32security, win32gui, win32process, pythoncom; "
-        "from lxml import etree; assert etree.fromstring(b'<doc/>').tag == 'doc'; "
-        "assert struct.calcsize('P') == 8; assert sys.version_info[:3] == (3, 13, 17)"
+        "win32event, win32security, win32gui, win32process, pythoncom\n"
+        "from lxml import etree\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "assert etree.fromstring(b'<doc/>').tag == 'doc'\n"
+        "assert struct.calcsize('P') == 8\n"
+        f"assert sys.version_info[:3] == {tuple(map(int, PYTHON_VERSION.split('.')))}\n"
+        "with sync_playwright() as driver:\n"
+        "    assert driver.chromium.name == 'chromium'\n"
     )
-    subprocess.run([runtime / "python.exe", "-X", "utf8", "-B", "-c", probe], cwd=runtime, check=True)
+    env = os.environ.copy()
+    for name in ("PLAYWRIGHT_NODEJS_PATH", "NODE_OPTIONS", "NODE_PATH"):
+        env.pop(name, None)
+    subprocess.run(
+        [runtime / "python.exe", "-X", "utf8", "-B", "-c", probe],
+        cwd=runtime,
+        env=env,
+        check=True,
+        timeout=60,
+    )
 
 
 def build(repo, stage, downloads, output, native):

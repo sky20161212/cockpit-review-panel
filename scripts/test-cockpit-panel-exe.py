@@ -1,7 +1,7 @@
 """Verify a packaged Cockpit EXE using a clean profile and a synthetic offline report.
 
 Usage: python scripts/test-cockpit-panel-exe.py --exe dist/cockpit-review-panel-windows-x64.exe
-Add --ui-output DIR for an optional local Chrome / Playwright download test.
+Add --ui-output DIR for local Chrome checks of exports and login preparation.
 """
 import argparse
 import hashlib
@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 EXPECTED_TXT = b"alpha@example.invalid\r\nbeta@example.invalid\r\n"
 FIXTURE_PASSWORD = "synthetic-password-密码"
 FIXTURE_TWO_FACTOR = "SYNTHETICFACTOR"
+LOGIN_LIST = f"alpha@example.invalid,{FIXTURE_PASSWORD}\nbeta@example.invalid"
 EXPECTED_CREDENTIALS = (
     f"alpha@example.invalid----{FIXTURE_PASSWORD}----{FIXTURE_TWO_FACTOR}\r\n"
     "beta@example.invalid--------\r\n"
@@ -162,8 +163,60 @@ def check_no_saved_credentials(profile):
             raise ValueError("The panel persisted a private fixture field")
 
 
+def check_reauth_browser(page, output, expect):
+    entry = page.get_by_role("button", name="登录与补授权", exact=True)
+    dialog = page.get_by_role("dialog", name="登录与补授权", exact=True)
+    saved = page.locator("#reauthSaved")
+    mode = page.locator("#reauthMode")
+    textarea = page.locator("#reauthText")
+    preview = page.locator("#reauthPreviewResult")
+    start = page.locator("#reauthStart")
+
+    entry.click()
+    expect(dialog).to_be_visible()
+    expect(saved).to_have_text("当前运行 0 个账号 · 本机加密保存 0 个")
+    expect(mode).to_have_value("dropped")
+    expect(page.locator("#reauthPersist")).not_to_be_checked()
+    textarea.fill(LOGIN_LIST)
+    page.locator("#reauthImport").click()
+    expect(textarea).to_have_value("")
+    expect(saved).to_have_text("当前运行 2 个账号 · 本机加密保存 0 个")
+    mode.select_option("all")
+    page.locator("#reauthPreview").click()
+    expect(preview).to_contain_text("可登录 2 个")
+    expect(preview).to_contain_text("缺密码 1 个")
+    labels = preview.locator("tbody tr td:first-child")
+    expect(labels).to_have_count(2)
+    rows = labels.all_text_contents()
+    if len(set(rows)) != 2 or any(not re.fullmatch(r"账号 [0-9A-F]{10}", label) for label in rows):
+        raise AssertionError("Login preview did not show distinct anonymous account labels")
+    markup = dialog.evaluate("node => node.outerHTML").encode("utf-8")
+    if any(field in markup for field in PRIVATE_FIXTURE_FIELDS):
+        raise AssertionError("Login preview exposed synthetic login details")
+    expect(page.locator("#reauthConsent")).not_to_be_checked()
+    expect(start).to_be_disabled()
+    page.screenshot(path=output / "login-dialog.png")
+
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    entry.click()
+    expect(saved).to_have_text("当前运行 2 个账号 · 本机加密保存 0 个")
+    expect(textarea).to_have_value("")
+    expect(mode).to_have_value("dropped")
+    expect(preview).to_be_hidden()
+    expect(start).to_be_hidden()
+    page.locator("#reauthAskClear").click()
+    expect(page.locator("#reauthClearConfirm")).to_be_visible()
+    expect(saved).to_have_text("当前运行 2 个账号 · 本机加密保存 0 个")
+    page.locator("#reauthClear").click()
+    expect(saved).to_have_text("当前运行 0 个账号 · 本机加密保存 0 个")
+    expect(page.locator("#reauthPreview")).to_be_disabled()
+    dialog.get_by_role("button", name="关闭", exact=True).first.click()
+    expect(dialog).to_be_hidden()
+
+
 def check_email_browser(url, output):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     output.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
@@ -180,8 +233,12 @@ def check_email_browser(url, output):
                 route.abort()
                 return
             if route.request.method == "POST":
-                calls.append(route.request.post_data_json)
-                if fail_next and route.request.post_data_json.get("act") == "emailCredentialsTxt":
+                request = route.request.post_data_json
+                calls.append(request)
+                if request.get("act") == "reauthStart":
+                    route.abort()
+                    return
+                if fail_next and request.get("act") == "emailCredentialsTxt":
                     fail_next = False
                     route.fulfill(status=400, content_type="application/json", body=json.dumps({
                         "code":"credential_conflict", "error":"synthetic-password-private-error"}))
@@ -278,8 +335,19 @@ def check_email_browser(url, output):
         if EXPECTED_APP_VERSION not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
             raise AssertionError("The runtime status panel did not display verified readiness")
         page.screenshot(path=output / "runtime-status.png")
+        page.locator("#modal [data-act='close']").first.click()
+        check_reauth_browser(page, output, expect)
+        login_calls = [call for call in calls if call.get("act") in {"reauthImport", "reauthPreview", "reauthClear", "reauthStart"}]
+        expected_login_calls = [
+            dict(act="reauthImport", text=LOGIN_LIST, persist=False, confirm="import-login-accounts"),
+            dict(act="reauthPreview", mode="all"),
+            dict(act="reauthClear", confirm="clear-login-accounts"),
+        ]
+        if errors or login_calls != expected_login_calls:
+            raise AssertionError("Unexpected browser login preparation request")
         browser.close()
     print("Verified packaged browser consent, private previews, both TXT formats and dialog reset.")
+    print("Verified packaged login list import, anonymous preview, reopen and confirmed clear.")
 
 
 def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output=None, real_native=False):

@@ -59,7 +59,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X utf8 -B cockpit-review-panel.py self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/schedule-ui.test.cjs
+          node --test tests/reauth-ui.test.cjs tests/schedule-ui.test.cjs
       - name: Build and exercise the independent native adapter
         shell: pwsh
         run: |

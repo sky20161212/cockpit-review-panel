@@ -37,7 +37,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check cockpit_review_panel/tag_emails.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/schedule-ui.test.cjs
+          node --check cockpit_review_panel/reauth.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/reauth-ui.test.cjs tests/schedule-ui.test.cjs
       - name: Test privacy, consent, ratings and demo
         run: python -m unittest discover -s tests -v
       - name: Run quota tests

@@ -171,6 +171,22 @@ def loadmod(name):
     return run_path(str(ROOT / (name + ".py")))
 
 
+def reauth_module():
+    """Load the optional reauthorization manager without copying its logic here."""
+    try:
+        from cockpit_review_panel import reauth
+        return reauth
+    except (ImportError, AttributeError):
+        path = ASSETS / "reauth.py"
+        need(path.is_file(), "重新授权模块不可用。")
+        return SimpleNamespace(**run_path(str(path)))
+
+
+def reauth_alias(email, aliaser):
+    """Return the existing per-install anonymous identity namespace."""
+    return aliaser(email, "login-account")
+
+
 def runtime_status():
     """Explicit, bounded health check. Never request account records or return raw diagnostics."""
     def probe(path, args):
@@ -1288,6 +1304,8 @@ def html_page(data=None):
         + "\n"
         + (ASSETS / "tag_emails.js").read_text(encoding="utf-8")
         + "\n"
+        + (ASSETS / "reauth.js").read_text(encoding="utf-8")
+        + "\n"
         + (ASSETS / "v2.js").read_text(encoding="utf-8")
     )
     css = (
@@ -1354,6 +1372,56 @@ def serve(auto_open, open_tag_emails=False):
     secret = secrets.token_urlsafe(32)
     exporter = loadmod("export-cockpit-tag-emails")
     email_session = exporter["EmailSession"]()
+    reauth = reauth_module()
+
+    def reauth_candidates():
+        """Read only explicit reauthorization evidence and return anonymous candidates."""
+        with exclusive():
+            accounts = exporter["read_cockpit"]()
+            members = [a for a in accounts if a.email is not None and not a.exclusion]
+            need(len(members) <= 10000, "账号清单过大，无法读取授权状态。")
+            if not members:
+                return []
+            with tempfile.TemporaryDirectory(prefix="reauth-ids-", dir=HOME) as td:
+                ids_path = Path(td) / "ids.json"
+                ids_path.write_text(
+                    json.dumps([a.identifier for a in members], ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                observed = meta("read-meta", ids_path)
+            rows = observed.get("rows") if isinstance(observed, dict) else None
+            need(isinstance(rows, list), "授权元数据返回格式异常，无法读取授权状态。")
+            need(all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in rows),
+                 "授权元数据记录格式异常，无法读取授权状态。")
+            by_id = {r.get("id"): r for r in rows if isinstance(r, dict)}
+            need(len(rows) == len(members) and len(by_id) == len(rows)
+                 and all(a.identifier in by_id for a in members),
+                 "授权元数据范围与账号清单不一致，无法判断需重新授权账号。")
+            fresh = exporter["read_cockpit"]()
+            before_names = sorted((a.identifier, a.email) for a in members)
+            after_names = sorted((a.identifier, a.email) for a in fresh
+                                 if a.email is not None and not a.exclusion)
+            need(before_names == after_names,
+                 "读取授权状态期间账号邮箱清单发生变化，请刷新后重试。")
+            result = []
+            for account in members:
+                record = by_id[account.identifier]
+                need(type(record.get("requires_reauth")) is bool
+                     and type(record.get("reauth_recovered")) is bool,
+                     "授权元数据缺少可核验的授权状态。")
+                if record["requires_reauth"] and not record["reauth_recovered"]:
+                    result.append({
+                        "email": account.email,
+                        "reason": "本机授权记录明确要求重新授权",
+                    })
+            return result
+
+    HOME.mkdir(parents=True, exist_ok=True)
+    reauth_aliaser = PRIV["aliaser"](HOME)
+    reauth_manager = reauth.Manager(
+        HOME, PRIV["seal"], PRIV["unseal"], reauth_candidates,
+        lambda email: reauth_alias(email, reauth_aliaser),
+    )
     last = [time.monotonic()]
     session_files = set()
     pending_preview = [None]
@@ -1468,9 +1536,12 @@ def serve(auto_open, open_tag_emails=False):
                 return self.send(403, {"error": "会话无效，请重新打开桌面快捷方式。", "code": "session_invalid"})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
-                need(0 < n <= 262144, "请求格式不正确。")
+                need(0 < n <= 1200256, "请求格式不正确。")
                 args = json.loads(self.rfile.read(n))
+                need(isinstance(args, dict), "请求格式不正确。")
                 act = args.get("act")
+                if act != "reauthImport":
+                    need(n <= 262144, "请求格式不正确。")
                 if act != "recoveryProbe":
                     last[0] = time.monotonic()
                 if act == "load":
@@ -1482,6 +1553,52 @@ def serve(auto_open, open_tag_emails=False):
                     with exclusive():
                         result = runtime_status()
                     return self.send(200, result)
+                if act == "reauthInfo":
+                    return self.send(200, reauth_manager.info())
+                if act == "reauthImport":
+                    if args.get("confirm") != "import-login-accounts":
+                        raise Problem("未确认导入登录账号。", "confirmation_required")
+                    with latch:
+                        need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        text = args.get("text")
+                        need(type(text) is str, "导入内容格式不正确。")
+                        result = reauth_manager.import_accounts(text, persist=args.get("persist", False))
+                    return self.send(200, result if isinstance(result, dict) else reauth_manager.info())
+                if act == "reauthClear":
+                    if args.get("confirm") != "clear-login-accounts":
+                        raise Problem("未确认清除登录账号。", "confirmation_required")
+                    with latch:
+                        need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        reauth_manager.clear_accounts()
+                    return self.send(200, reauth_manager.info())
+                if act == "reauthPreview":
+                    with latch:
+                        need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        mode = args.get("mode", "dropped")
+                        result = reauth_manager.preview(mode=mode)
+                    return self.send(200, result)
+                if act == "reauthStart":
+                    if args.get("confirm") != "start-account-login":
+                        raise Problem("未确认启动账号登录。", "confirmation_required")
+                    with latch:
+                        need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        reauth_manager.start(args.get("nonce"))
+                    return self.send(200, {"accepted": True})
+                if act == "reauthStatus":
+                    return self.send(200, reauth_manager.status())
+                if act == "reauthCancel":
+                    if args.get("confirm") != "cancel-account-login":
+                        raise Problem("未确认取消账号登录。", "confirmation_required")
+                    with latch:
+                        reauth_manager.cancel()
+                    return self.send(200, reauth_manager.status())
+                if act == "reauthDownload":
+                    if args.get("confirm") != "download-login-tokens":
+                        raise Problem("未确认下载登录令牌。", "confirmation_required")
+                    bundle = reauth_manager.download()
+                    need(isinstance(bundle, (bytes, bytearray)), "登录令牌导出格式不正确。")
+                    return self.send(200, bytes(bundle), "application/json; charset=utf-8",
+                                     "cockpit-reauth-" + stamp() + ".json")
                 if act == "enableWrite":
                     need(args.get("confirm") == "open-write-session", "请先确认开启本次标签写入。")
                     with latch:
@@ -1498,6 +1615,10 @@ def serve(auto_open, open_tag_emails=False):
                         pending_preview[0] = dict(nonce=nonce, expected=expected, at=time.monotonic())
                     return self.send(200, dict(summary, nonce=nonce))
                 if act in ("emailTags", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
+                    if act == "emailCleanup":
+                        with latch:
+                            need(not state["busy"], "评估或导出正在运行，请稍候。")
+                            need(not reauth_manager.status()["busy"], "登录操作正在运行，请稍候。")
                     result = email_action(exporter, email_session, args)
                     if act == "emailTxt":
                         return self.send(200, result, "text/plain; charset=utf-8",
@@ -1561,6 +1682,7 @@ def serve(auto_open, open_tag_emails=False):
                         need(args.get("id"), "未选定评估记录。")
                     with latch:
                         need(not state["busy"], "评估或导出正在运行，请稍候。")
+                        need(not reauth_manager.status()["busy"], "登录操作正在运行，请稍候。")
                         if act == "pendingResolve":
                             preview = pending_preview[0]
                             pending_preview[0] = None
@@ -1574,6 +1696,8 @@ def serve(auto_open, open_tag_emails=False):
                     Thread(target=task, args=(act, args), daemon=False).start()
                     return self.send(200, {"accepted": True})
                 raise Problem("未知操作。")
+            except reauth.ReauthError as e:
+                return self.send(400, {"error": str(e), "code": e.code})
             except Problem as e:
                 return self.send(400, {"error": str(e), "code": e.code})
             except Exception:
@@ -1599,12 +1723,17 @@ def serve(auto_open, open_tag_emails=False):
                 return
         else:
             print(link, flush=True)
-        while time.monotonic() - last[0] < 3600 or state["busy"]:
+        while (time.monotonic() - last[0] < 3600 or state["busy"]
+               or reauth_manager.status()["busy"]):
             server.handle_request()
             if instance and time.monotonic() - renewed >= 60:
                 instance["publish"](globals(), lease, ttl=3600)
                 renewed = time.monotonic()
     finally:
+        try:
+            reauth_manager.close()
+        except Exception:
+            pass
         server.server_close()
         if instance and lease and lease["owner"]:
             instance["cleanup"](globals(), lease)
