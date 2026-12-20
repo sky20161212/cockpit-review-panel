@@ -27,6 +27,11 @@ EXPECTED_CREDENTIALS = (
     "beta@example.invalid--------\r\n"
 ).encode("utf-8")
 PRIVATE_FIXTURE_FIELDS = (b"@example.invalid", b"fixture-id", b"synthetic-password-", FIXTURE_TWO_FACTOR.encode("ascii"))
+EXPECTED_APP_VERSION = re.search(
+    r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']',
+    (Path(__file__).resolve().parents[1] / "cockpit_review_panel" / "runtime.py").read_text(encoding="utf-8"),
+    re.MULTILINE,
+).group(1)
 
 
 def stop_test_process(process):
@@ -270,7 +275,7 @@ def check_email_browser(url, output):
         page.locator("[data-act='runtimeStatus']").first.click()
         page.wait_for_function("() => document.getElementById('runtimeRefresh') && !document.getElementById('runtimeRefresh').disabled")
         health = page.locator("#runtimeStatus").inner_text()
-        if "0.5.1" not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
+        if EXPECTED_APP_VERSION not in page.locator("#modal").inner_text() or "可用" not in health or "已连接" not in health:
             raise AssertionError("The runtime status panel did not display verified readiness")
         page.screenshot(path=output / "runtime-status.png")
         browser.close()
@@ -317,7 +322,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                 raise ValueError("Live panel did not honor the explicit write permission")
             if state.get("openTagEmails") is not tag_emails:
                 raise ValueError("Unexpected email dialog startup mode")
-            if state.get("appVersion") != "0.5.1":
+            if state.get("appVersion") != EXPECTED_APP_VERSION:
                 raise ValueError("Missing release version")
             # A second launcher must exit after reopening the existing same-mode
             # server. It must not create another interpreter or change consent.
@@ -376,7 +381,7 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                     connection.request("POST", "/api", '{"act":"runtimeStatus"}', headers)
                     response = connection.getresponse()
                     health = json.loads(response.read())
-                    if response.status != 200 or health != dict(appVersion="0.5.1", cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.1")):
+                    if response.status != 200 or health != dict(appVersion=EXPECTED_APP_VERSION, cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.1")):
                         raise ValueError("The actual bundled adapter or doctor failed readiness")
                 check_email_api(connection, headers, fixture, invocations, profile / "synthetic.json")
                 if ui_output is not None:
