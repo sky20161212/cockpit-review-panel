@@ -80,6 +80,25 @@ class SyncIntegrationTests(unittest.TestCase):
         })
         self.assertNotIn("private-fixture", str(caught.exception))
 
+    def test_locked_plan_is_reported_as_assessment_verification_failure(self):
+        locked = {
+            "version": 2,
+            "id": "fixture",
+            "criteria": {},
+            "locked": "同档首发有未保留的诊断",
+            "diag": {"fixedObserved": 7, "fixedTotal": 11},
+            "rows": [],
+        }
+        problem = self.problem
+        with patch.dict(self.ctx, criteria_now=Mock(return_value={}), choose=Mock(return_value=Path("fixture"))):
+            with self.assertRaises(problem) as caught:
+                run_path(str(ROOT / "cockpit_review_panel" / "label_ops.py"))["sync_all"](
+                    {**self.ctx, "Problem": problem, "need": Mock()}, locked, "scheduled", lambda _: None
+                )
+        self.assertEqual(caught.exception.code, "verification_failed")
+        self.assertEqual(caught.exception.stage, "assessment")
+        self.assertEqual(caught.exception.stats, {"fixedObserved": 7, "fixedTotal": 11})
+
     def test_explicit_pending_confirmation_uses_fresh_guard(self):
         stats = dict(checked=1, cleared=0, stillRequired=0, unverified=0, pending=1)
         execute = Mock(return_value=(stats, []))

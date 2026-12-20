@@ -159,7 +159,21 @@ def sync_all(ctx, panel, origin, progress):
         and panel.get("criteria") == ctx["criteria_now"](),
         "本轮评估或规则已变化，未同步标签。",
     )
-    need(not panel.get("locked"), "标签预检未通过，已保存本轮评估，未自动更新标签。")
+    if panel.get("locked"):
+        # A locked plan is an assessment verification failure, not a generic
+        # backend failure. Keep anonymous coverage counts for the scheduler/UI.
+        diag = panel.get("diag") if isinstance(panel.get("diag"), dict) else {}
+        stats = {
+            key: diag[key]
+            for key in ("fixedObserved", "fixedTotal")
+            if type(diag.get(key)) is int and diag[key] >= 0
+        }
+        raise ctx["Problem"](
+            "标签预检未通过，已保存本轮评估，未自动更新标签。",
+            "verification_failed",
+            stage="assessment",
+            stats=stats,
+        )
     selected = [r for r in panel["rows"] if r["change"]]
     if not selected:
         need(

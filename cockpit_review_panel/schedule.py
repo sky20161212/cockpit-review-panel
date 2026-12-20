@@ -54,6 +54,7 @@ NOTIFICATION_STATES = ("disabled", "not_needed", "submitted", "failed")
 SYNC_FIELDS = (
     "synced", "reauthChecked", "reauthCleared", "reauthStillRequired",
     "reauthUnverified", "reauthPending", "floorRaised", "floorPending", "labelsPending",
+    "fixedObserved", "fixedTotal",
 )
 STAT_ALIASES = dict(changed="synced", checked="reauthChecked", cleared="reauthCleared",
                     stillRequired="reauthStillRequired", unverified="reauthUnverified", pending="reauthPending")
