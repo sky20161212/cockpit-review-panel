@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 EXPECTED_TXT = b"alpha@example.invalid\r\nbeta@example.invalid\r\n"
 EXPORT_TAGS = ("示例分组", "需要重新授权")
 EXPORT_DOMAIN = "example.invalid"
+SECOND_DOMAIN = "second.invalid"
+EXCLUDED_DOMAIN = "third.invalid"
 FIXTURE_PASSWORD = "synthetic-password-密码"
 FIXTURE_TWO_FACTOR = "SYNTHETICFACTOR"
 LOGIN_LIST = f"alpha@example.invalid,{FIXTURE_PASSWORD}\nbeta@example.invalid"
@@ -30,6 +32,9 @@ EXPECTED_CREDENTIALS = (
     "beta@example.invalid--------\r\n"
 ).encode("utf-8")
 PRIVATE_FIXTURE_FIELDS = (b"@example.invalid", b"fixture-id", b"synthetic-password-", FIXTURE_TWO_FACTOR.encode("ascii"))
+MULTI_TXT = EXPECTED_TXT.replace(b"beta@example.invalid", b"beta@second.invalid")
+MULTI_CREDENTIALS = EXPECTED_CREDENTIALS.replace(b"beta@example.invalid", b"beta@second.invalid")
+MULTI_PRIVATE_FIELDS = PRIVATE_FIXTURE_FIELDS + (b"beta@second.invalid", b"gamma@third.invalid")
 EXPECTED_APP_VERSION = re.search(
     r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']',
     (Path(__file__).resolve().parents[1] / "cockpit_review_panel" / "runtime.py").read_text(encoding="utf-8"),
@@ -49,17 +54,21 @@ def stop_test_process(process):
     process.wait(timeout=20)
 
 
-def fixture_preview_key(scope, domain):
+def fixture_preview_key(scope, selected_domains, *, multi=False):
     def counts(item):
         return tuple(item[name] for name in ("members", "emails", "duplicates", "apiKeys", "invalid"))
 
-    whole = (4, 2, 1, 1, 0)
-    filtered = (3, 2, 1, 0, 0)
-    domains = scope["domains"]
+    whole = (5, 3, 1, 1, 0) if multi else (4, 2, 1, 1, 0)
+    domains = {EXPORT_DOMAIN: (2, 1, 1, 0, 0)} if multi else {EXPORT_DOMAIN: (3, 2, 1, 0, 0)}
+    if multi:
+        domains.update({SECOND_DOMAIN: (1, 1, 0, 0, 0), EXCLUDED_DOMAIN: (1, 1, 0, 0, 0)})
+    filtered = whole
+    if selected_domains:
+        filtered = tuple(map(sum, zip(*(domains[name] for name in selected_domains))))
     key = scope["key"]
-    if (scope["tagCount"] != len(EXPORT_TAGS) or scope["domain"] != domain
-            or counts(scope) != (filtered if domain else whole)
-            or len(domains) != 1 or domains[0]["domain"] != EXPORT_DOMAIN or counts(domains[0]) != filtered
+    if (scope["tagCount"] != len(EXPORT_TAGS) or scope["selectedDomains"] != selected_domains
+            or counts(scope) != filtered
+            or [(item["domain"], counts(item)) for item in scope["domains"]] != sorted(domains.items())
             or not re.fullmatch(r"[a-f0-9]{64}", key)):
         raise ValueError("Unexpected combined preview counts, domain or export key")
     return key
@@ -77,7 +86,7 @@ def check_combined_cleanup(connection, headers):
         raise ValueError("Cleanup fixture catalog failed or exposed a private field")
     items = {row["label"]: row["key"] for row in json.loads(raw)["items"]}
     status, _, raw = post_api(connection, headers, act="emailPreview", confirm="preview-tag-export",
-                              keys=[items[label] for label in EXPORT_TAGS], domain=None)
+                              keys=[items[label] for label in EXPORT_TAGS], domains=None)
     if status != 200 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS):
         raise ValueError("Cleanup fixture preview failed or exposed a private field")
     key = fixture_preview_key(json.loads(raw), None)
@@ -112,11 +121,11 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
             raise ValueError("The domain and whole tag share an export key")
         return item, domain, [items[label]["key"] for label in EXPORT_TAGS]
 
-    def combined(keys, domain):
-        status, _, raw = post(act="emailPreview", keys=keys, domain=domain, confirm="preview-tag-export")
+    def combined(keys, domains):
+        status, _, raw = post(act="emailPreview", keys=keys, domains=domains, confirm="preview-tag-export")
         if status != 200 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS):
             raise ValueError("Combined preview failed or exposed a private field")
-        key = fixture_preview_key(json.loads(raw), domain)
+        key = fixture_preview_key(json.loads(raw), domains)
         if key in keys:
             raise ValueError("Combined preview reused a tag key")
         return key
@@ -146,8 +155,15 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
         download_emails(current["key"])
 
     _, _, keys = catalog()
+    status, _, raw = post(act="emailPreview", keys=keys, domain=EXPORT_DOMAIN, confirm="preview-tag-export")
+    if status != 200 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS):
+        raise ValueError("Legacy preview failed or exposed a private field")
+    legacy = json.loads(raw)
+    if legacy["domain"] != EXPORT_DOMAIN or "selectedDomains" in legacy:
+        raise ValueError("Legacy single-domain preview changed its scope format")
+    download_emails(legacy["key"])
     all_domains = combined(keys, None)
-    selected_domain = combined(keys, EXPORT_DOMAIN)
+    selected_domain = combined(keys, [EXPORT_DOMAIN])
     if all_domains == selected_domain:
         raise ValueError("Repreview did not rotate the combined key")
     require_rejected(dict(act="emailTxt", confirm="export-real-emails", key=all_domains))
@@ -156,8 +172,8 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
     expired = combined(keys, None)
     _, _, new_keys = catalog()
     require_rejected(dict(act="emailTxt", confirm="export-real-emails", key=expired))
-    require_rejected(dict(act="emailPreview", confirm="preview-tag-export", keys=keys, domain=EXPORT_DOMAIN))
-    request = dict(act="emailCredentialsTxt", key=combined(new_keys, EXPORT_DOMAIN))
+    require_rejected(dict(act="emailPreview", confirm="preview-tag-export", keys=keys, domains=[EXPORT_DOMAIN]))
+    request = dict(act="emailCredentialsTxt", key=combined(new_keys, [EXPORT_DOMAIN]))
     require_rejected(request)
     require_rejected(dict(request, confirm="export-real-emails"))
     if invocations is not None and invocations.exists():
@@ -196,7 +212,7 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
         return
 
     _, _, keys = catalog()
-    request["key"] = combined(keys, EXPORT_DOMAIN)
+    request["key"] = combined(keys, [EXPORT_DOMAIN])
     original = fixture.read_bytes()
     conflicting = json.loads(original)
     conflicting["rows"][-1]["account_password"] = "synthetic-password-conflict"
@@ -210,10 +226,61 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
         raise ValueError("Expected one backend call for the conflicting account rows")
 
 
+def add_fixture_domains(records):
+    records[1]["email"] = f"beta@{SECOND_DOMAIN}"
+    records.append(dict(id="fixture-id-4", plan="Plus", email=f"gamma@{EXCLUDED_DOMAIN}", tags=[EXPORT_TAGS[0]]))
+    return records
+
+
+def check_multidomain_email_api(connection, headers, roster, url=None, output=None):
+    original = roster.read_bytes()
+    try:
+        roster.write_text(json.dumps(add_fixture_domains(json.loads(original))), encoding="ascii")
+        status, _, raw = post_api(connection, headers, act="emailTags", confirm="list-local-tags")
+        if status != 200 or any(field in raw for field in MULTI_PRIVATE_FIELDS):
+            raise ValueError("Multi-domain catalog failed or exposed a private field")
+        items = {row["label"]: row["key"] for row in json.loads(raw)["items"]}
+        request = dict(act="emailPreview", confirm="preview-tag-export", keys=[items[label] for label in EXPORT_TAGS])
+        for scope in (dict(domains=[]), dict(domains=["unknown.invalid"]),
+                      dict(domain=EXPORT_DOMAIN, domains=[SECOND_DOMAIN])):
+            status, response_headers, raw = post_api(connection, headers, **request, **scope)
+            if (status != 400 or response_headers.get("Content-Disposition")
+                    or any(field in raw for field in MULTI_PRIVATE_FIELDS)):
+                raise ValueError("An invalid multi-domain selection was accepted or exposed a private field")
+
+        status, _, raw = post_api(connection, headers, **request, domains=None)
+        if status != 200 or any(field in raw for field in MULTI_PRIVATE_FIELDS):
+            raise ValueError("All-domains preview failed or exposed a private field")
+        whole_key = fixture_preview_key(json.loads(raw), None, multi=True)
+        status, _, raw = post_api(connection, headers, **request, domains=[SECOND_DOMAIN, EXPORT_DOMAIN, SECOND_DOMAIN])
+        if status != 200 or any(field in raw for field in MULTI_PRIVATE_FIELDS):
+            raise ValueError("Two-domain preview failed or exposed a private field")
+        key = fixture_preview_key(json.loads(raw), [EXPORT_DOMAIN, SECOND_DOMAIN], multi=True)
+        if key == whole_key or key in items.values():
+            raise ValueError("Two-domain preview reused a previous key")
+        status, response_headers, txt = post_api(connection, headers, act="emailTxt", confirm="export-real-emails", key=key)
+        if (status != 200 or txt != MULTI_TXT or response_headers.get("X-Cockpit-Export-Count") != "2"
+                or response_headers.get("Content-Type") != "text/plain; charset=utf-8"):
+            raise ValueError("Two-domain TXT included the unselected domain or incorrect emails")
+        if output is not None:
+            fixture = roster.with_name("synthetic-credentials.json")
+            original_fixture = fixture.read_bytes()
+            try:
+                _, _, calls = credential_fixture(roster.parent)
+                check_email_browser(url, output, multi=True)
+                if calls.read_text(encoding="ascii").splitlines() != ["export-credentials"] * 3:
+                    raise ValueError("Expected one backend call for the confirmed multi-domain browser export")
+            finally:
+                fixture.write_bytes(original_fixture)
+    finally:
+        roster.write_bytes(original)
+
+
 def credential_fixture(profile):
     backend = profile / "backend.cmd"
     backend.write_bytes(
         b'@echo off\r\n'
+        b'if "%*"=="capabilities" (echo {"version":"0.5.1","protocol":1,"features":["metadata","credential_export"]} & exit /b 0)\r\n'
         b'>>"%~dp0backend-calls.txt" echo export-credentials\r\n'
         b'if not "%*"=="export-credentials --confirm-sensitive-export" exit /b 1\r\n'
         b'type "%~dp0synthetic-credentials.json"\r\n'
@@ -294,7 +361,7 @@ def check_reauth_browser(page, output, expect):
     expect(dialog).to_be_hidden()
 
 
-def check_email_browser(url, output):
+def check_email_browser(url, output, *, multi=False):
     from playwright.sync_api import expect, sync_playwright
 
     output.mkdir(parents=True, exist_ok=True)
@@ -304,6 +371,10 @@ def check_email_browser(url, output):
         page.set_default_timeout(10000)
         errors, calls = [], []
         fail_next = False
+        selected_domains = [EXPORT_DOMAIN, SECOND_DOMAIN] if multi else [EXPORT_DOMAIN]
+        available_domains = selected_domains + ([EXCLUDED_DOMAIN] if multi else [])
+        email_txt = MULTI_TXT if multi else EXPECTED_TXT
+        credential_txt = MULTI_CREDENTIALS if multi else EXPECTED_CREDENTIALS
         page.on("pageerror", lambda error: errors.append(type(error).__name__))
 
         def intercept(route):
@@ -329,7 +400,8 @@ def check_email_browser(url, output):
                                       and response.request.post_data_json.get("act") == action) as event:
                 page.locator(selector).click()
             response = event.value
-            if response.status != 200 or any(field in response.body() for field in PRIVATE_FIXTURE_FIELDS):
+            private_fields = MULTI_PRIVATE_FIELDS if multi else PRIVATE_FIXTURE_FIELDS
+            if response.status != 200 or any(field in response.body() for field in private_fields):
                 raise AssertionError("Browser preview failed or exposed a private field")
             return response.request.post_data_json, response.json()
 
@@ -338,20 +410,30 @@ def check_email_browser(url, output):
             expect(page.locator("#emailListButton")).to_be_enabled()
             return {item["label"]: item for item in result["items"]}
 
-        def preview(items, domain):
+        def domain_options(*, counted=False):
+            counts = [1, 1, 1] if multi else [2]
+            expected = [f"@{name}（{counts[i]}）" if counted else f"@{name}"
+                        for i, name in enumerate(available_domains)]
+            expect(page.locator("#emailDomain .emailDomainChoice span")).to_have_text(expected)
+
+        def domain_box(name):
+            return page.locator(f'#emailDomain input[value="{name}"]')
+
+        def preview(items, domains):
             expect(page.locator("#emailPreviewButton")).to_have_text("核对所选范围")
             request, scope = click_api("#emailPreviewButton", "emailPreview")
             keys = {items[label]["key"] for label in EXPORT_TAGS}
             sent_keys = request.pop("keys")
             if (len(sent_keys) != len(keys) or set(sent_keys) != keys
-                    or request != dict(act="emailPreview", domain=domain, confirm="preview-tag-export")):
-                raise AssertionError("Browser preview did not request the checked tags and selected domain")
-            key = fixture_preview_key(scope, domain)
+                    or request != dict(act="emailPreview", domains=domains, confirm="preview-tag-export")):
+                raise AssertionError("Browser preview did not request the checked tags and selected domains")
+            key = fixture_preview_key(scope, domains, multi=multi)
             if key in keys:
                 raise AssertionError("Browser preview reused a tag key")
+            members, emails = str(scope["members"]), str(scope["emails"])
             expect(page.locator("#emailPreview .kv b")).to_have_text(
-                ["3", "2", "0", "0", "1"] if domain else ["4", "2", "1", "0", "1"])
-            expect(page.locator("#emailDomain option")).to_have_text(["全部邮箱域名", "@example.invalid（2）"])
+                [members, emails, "0" if domains else "1", "0", "1"])
+            domain_options(counted=True)
             expect(page.locator("#emailConsent")).to_be_enabled()
             expect(page.locator("#emailDownload")).to_be_disabled()
             return key
@@ -366,17 +448,32 @@ def check_email_browser(url, output):
             for label in EXPORT_TAGS:
                 page.get_by_label(label, exact=True).check()
             expect(page.locator("#emailTag input:checked")).to_have_count(len(EXPORT_TAGS))
-            expect(page.locator("#emailDomain option")).to_have_text(["全部邮箱域名", "@example.invalid"])
+            expect(page.locator("#emailDomainAll")).to_be_checked()
+            domain_options()
             require_new_preview()
 
-        def select_domain(items):
+        def select_domains(items):
             whole_key = preview(items, None)
             page.locator("#emailConsent").check()
-            page.locator("#emailDomain").select_option(value=EXPORT_DOMAIN)
+            domain_box(EXPORT_DOMAIN).check()
             require_new_preview()
-            domain_key = preview(items, EXPORT_DOMAIN)
+            expect(page.locator("#emailDomainAll")).not_to_be_checked()
+            domain_box(EXPORT_DOMAIN).uncheck()
+            expect(page.locator("#emailDomain input:checked")).to_have_count(0)
+            expect(page.locator("#emailDomainAll")).not_to_be_checked()
+            expect(page.locator("#emailPreviewButton")).to_be_disabled()
+            domain_box(EXPORT_DOMAIN).check()
+            page.locator("#emailDomainClear").click()
+            expect(page.locator("#emailDomainAll")).not_to_be_checked()
+            expect(page.locator("#emailDomain input:checked")).to_have_count(0)
+            expect(page.locator("#emailPreviewButton")).to_be_disabled()
+            page.locator("#emailDomainAll").check()
+            expect(page.locator("#emailPreviewButton")).to_be_enabled()
+            for domain in selected_domains:
+                domain_box(domain).check()
+            domain_key = preview(items, selected_domains)
             if domain_key == whole_key:
-                raise AssertionError("Changing the preview domain did not rotate the combined key")
+                raise AssertionError("Changing domains did not rotate the combined key")
             return domain_key
 
         def refresh_domain(items, previous_key):
@@ -387,17 +484,21 @@ def check_email_browser(url, output):
                         or refreshed[label]["key"] == items[label]["key"]):
                     raise AssertionError("Refreshing did not retain the tag choice and rotate its key")
             expect(page.locator("#emailTag input:checked")).to_have_count(len(EXPORT_TAGS))
-            expect(page.locator("#emailDomain")).to_have_value(EXPORT_DOMAIN)
-            expect(page.locator("#emailDomain option:checked")).to_have_text("@example.invalid")
+            expect(page.locator("#emailDomainAll")).not_to_be_checked()
+            expect(page.locator("#emailDomain input:checked")).to_have_count(len(selected_domains))
+            for domain in selected_domains:
+                expect(domain_box(domain)).to_be_checked()
+            domain_options()
             require_new_preview()
-            key = preview(refreshed, EXPORT_DOMAIN)
+            key = preview(refreshed, selected_domains)
             if key == previous_key:
                 raise AssertionError("Refresh and repreview did not rotate the combined key")
             return key
 
         def check_private_fields():
             body = page.locator("body").inner_text().encode("utf-8")
-            fixture_emails = (b"alpha@example.invalid", b"beta@example.invalid", b"skip@example.invalid")
+            fixture_emails = (b"alpha@example.invalid", b"beta@example.invalid", b"skip@example.invalid",
+                              b"beta@second.invalid", b"gamma@third.invalid")
             if (any(email in body.lower() for email in fixture_emails)
                     or any(field in body for field in PRIVATE_FIXTURE_FIELDS[1:])):
                 raise AssertionError("The browser displayed a private preview field")
@@ -413,7 +514,8 @@ def check_email_browser(url, output):
             page.locator("[data-act='tagEmails']").click()
             if (page.locator("#emailPicker").is_visible() or page.locator("#emailConsent").is_checked()
                     or page.locator("#emailFormat").input_value() != "emails"
-                    or page.locator("#emailDomain").input_value() != ""):
+                    or not page.locator("#emailDomainAll").is_checked()
+                    or page.locator("#emailDomain input:checked").count()):
                 raise AssertionError("Consent, mode, domain or custom labels survived closing the dialog")
 
         page.route("**/*", intercept)
@@ -434,18 +536,18 @@ def check_email_browser(url, output):
         expect(page.locator("#emailTag input:checked")).to_have_count(0)
         expect(page.locator("#emailPreviewButton")).to_be_disabled()
         check_tags()
-        domain_key = select_domain(items)
+        domain_key = select_domains(items)
         page.locator("#emailConsent").check()
         email_key = refresh_domain(items, domain_key)
         page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-emails.png")
-        download("emails", EXPECTED_TXT)
+        download("emails", email_txt)
         if "2" not in page.locator("#toast").inner_text():
             raise AssertionError("Missing email export count")
         reopen()
         items = catalog()
         check_tags()
-        rejected_credentials_key = select_domain(items)
+        rejected_credentials_key = select_domains(items)
 
         for mode in ("credentials", "emails", "credentials"):
             page.locator("#emailConsent").check()
@@ -463,7 +565,7 @@ def check_email_browser(url, output):
         credentials_key = refresh_domain(items, rejected_credentials_key)
         page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-credentials.png")
-        download("accounts", EXPECTED_CREDENTIALS)
+        download("accounts", credential_txt)
         summary = page.locator("#toast").inner_text()
         if not all(value in summary for value in ("2", "密码", "1", "2FA")):
             raise AssertionError("Missing credential completeness summary")
@@ -604,10 +706,10 @@ def verify_gui(delivered, profile, env, allow_write, tag_emails=False, ui_output
                     if response.status != 200 or health != dict(appVersion=EXPECTED_APP_VERSION, cli=dict(state="connected"), adapter=dict(state="ready", version="0.5.1")):
                         raise ValueError("The actual bundled adapter or doctor failed readiness")
                 check_email_api(connection, headers, fixture, invocations, profile / "synthetic.json")
-                if ui_output is not None:
+                if not real_native:
+                    check_multidomain_email_api(connection, headers, profile / "synthetic.json", url, ui_output)
+                elif ui_output is not None:
                     check_email_browser(url, ui_output)
-                    if invocations is not None and invocations.read_text(encoding="ascii").splitlines() != ["export-credentials"] * 3:
-                        raise ValueError("Expected one backend call for the confirmed browser export")
                 check_no_saved_credentials(profile)
         finally:
             connection.close()
@@ -671,7 +773,8 @@ def verify(executable, ui_output=None, fixture_writer=None):
             raise ValueError("A test-only fixture writer was included in the delivered payload")
         verify_gui(delivered, profile, env, allow_write=False)
         verify_gui(delivered, profile, env, allow_write=True)
-        verify_gui(delivered, profile, env, allow_write=False, tag_emails=True)
+        verify_gui(delivered, profile, env, allow_write=False, tag_emails=True,
+                   ui_output=ui_output / "multi-domain" if ui_output is not None else None)
         if fixture_writer:
             verify_gui(delivered, profile, env, allow_write=False, tag_emails=True,
                        ui_output=ui_output, real_native=True)

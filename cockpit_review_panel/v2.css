@@ -3,16 +3,19 @@
 #emailPicker{margin-top:16px}
 #emailPicker>label[for]{display:block;margin-bottom:5px;font-weight:600}
 #emailPicker>select{max-width:100%;width:100%}
-#emailTagGroup{min-width:0;border:0;margin:0 0 12px;padding:0}
-#emailTagGroup legend{padding:0;font-weight:600}
+#emailTagGroup,#emailDomainGroup{min-width:0;border:0;margin:0 0 12px;padding:0}
+#emailTagGroup legend,#emailDomainGroup legend{padding:0;font-weight:600}
 .emailTagToolbar{gap:8px;flex-wrap:wrap;margin:6px 0;color:var(--muted);font-size:13px}
-#emailSelectionLimit{margin:4px 0 8px}
-#emailTag{max-height:clamp(108px,26vh,214px);overflow-y:auto;border:1px solid var(--line);border-radius:8px}
-.emailTagChoice{display:flex;align-items:baseline;gap:8px;padding:7px 10px;cursor:pointer;overflow-wrap:anywhere;font-size:13px}
-.emailTagChoice+.emailTagChoice{border-top:1px solid var(--line)}
-.emailTagChoice input{flex:none;align-self:center}
-.emailTagChoice:has(input:checked){background:#edf8f5}
-.emailTagChoice:has(input:disabled){opacity:.6;cursor:default}
+#emailSelectionLimit,#emailDomainLimit{margin:4px 0 8px}
+#emailTag,#emailDomain{max-height:clamp(108px,26vh,214px);overflow-y:auto;border:1px solid var(--line);border-radius:8px}
+.emailTagChoice,.emailDomainChoice{display:flex;align-items:baseline;gap:8px;padding:7px 10px;cursor:pointer;overflow-wrap:anywhere;font-size:13px}
+.emailTagChoice+.emailTagChoice,.emailDomainChoice+.emailDomainChoice{border-top:1px solid var(--line)}
+.emailTagChoice input,.emailDomainChoice input{flex:none;align-self:center}
+.emailTagChoice:has(input:checked),.emailDomainChoice:has(input:checked){background:#edf8f5}
+.emailTagChoice:has(input:disabled),.emailDomainChoice:has(input:disabled){opacity:.6;cursor:default}
+#emailDomain{max-height:clamp(80px,20vh,145px)}
+.emailDomainAll{display:flex;align-items:center;gap:6px;color:var(--ink);cursor:pointer}
+.emailDomainAll:has(input:disabled){opacity:.6;cursor:default}
 .emailPreviewActions{margin:9px 0}
 #emailPicker>label[for="emailFormat"]{margin-top:12px}
 #emailFormatHint{margin-top:8px}

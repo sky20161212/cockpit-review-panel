@@ -1349,6 +1349,10 @@ def email_action(exporter, session, args):
             if act == "emailTags":
                 return session.list_items(exporter["read_cockpit"]())
             if act == "emailPreview":
+                if "domains" in args:
+                    if "domain" in args:
+                        return session.preview(args.get("keys"), args["domain"], domains=args["domains"])
+                    return session.preview(args.get("keys"), domains=args["domains"])
                 return session.preview(args.get("keys"), args.get("domain"))
             tag, picked = session.resolve(args.get("key"))
             if act == "emailCleanup" and (isinstance(tag, tuple) or picked.domain is not None):

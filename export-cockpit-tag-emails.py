@@ -68,7 +68,7 @@ class Selection:
     api_key_count: int
     invalid_count: int
     duplicate_count: int
-    domain: str | None = None
+    domain: str | tuple[str, ...] | None = None
 
     @property
     def signature(self):
@@ -172,6 +172,15 @@ def email_domain(email):
     return normalize_domain(email.rsplit("@", 1)[1])
 
 
+def normalize_domains(values):
+    """None means all; an empty explicit selection never widens to all domains."""
+    if values is None:
+        return None
+    if not isinstance(values, list) or not 1 <= len(values) <= 100:
+        raise ExportError("请选择 1 至 100 个邮箱后缀，或明确选择全部邮箱域名。", "selection_invalid")
+    return tuple(sorted({normalize_domain(value) for value in values}))
+
+
 def select(accounts, tag, domain=None):
     return select_many(accounts, tag if isinstance(tag, tuple) else (tag,), domain)
 
@@ -179,12 +188,14 @@ def select(accounts, tag, domain=None):
 def select_many(accounts, tags, domain=None):
     """Union matching account identities before deduplicating email addresses."""
     tags = set(tags)
-    domain = normalize_domain(domain) if domain is not None else None
+    domain = (normalize_domains(list(domain)) if isinstance(domain, tuple)
+              else normalize_domain(domain) if domain is not None else None)
     members = list({a.identifier: a for a in accounts
                     if (None in tags and not a.tags) or a.tags.intersection(tags)}.values())
     if domain is not None:
+        allowed = set(domain) if isinstance(domain, tuple) else {domain}
         members = [a for a in members if a.email is not None and not a.exclusion
-                   and email_domain(a.email) == domain]
+                   and email_domain(a.email) in allowed]
     members.sort(key=lambda a: a.identifier)
     unique = {}
     for account in members:
@@ -398,6 +409,9 @@ def refresh_and_export(read, tag, before, output_dir, cancelled):
     return accounts, write_emails(output_dir, tag, current)
 
 
+_UNSET = object()
+
+
 class EmailSession:
     """Short-lived, single-use previews. Called only under the panel operation lock."""
 
@@ -459,7 +473,7 @@ class EmailSession:
             ))
         return dict(total=len(accounts), items=items)
 
-    def preview(self, keys, domain=None):
+    def preview(self, keys, domain=_UNSET, *, domains=_UNSET):
         """Verify the selected tag union and issue one short-lived download consent."""
         if self.combined_key is not None:
             self.previews.pop(self.combined_key, None)
@@ -468,7 +482,13 @@ class EmailSession:
                 or any(not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key) for key in keys)
                 or len(set(keys)) != len(keys)):
             raise ExportError("请选择 1 至 100 个不同的标签。", "selection_invalid")
-        domain = normalize_domain(domain) if domain is not None else None
+        multiple_domains = domains is not _UNSET
+        if multiple_domains:
+            if domain is not _UNSET:
+                raise ExportError("请只使用一种邮箱后缀选择方式。", "selection_invalid")
+            domain = normalize_domains(domains)
+        else:
+            domain = normalize_domain(domain) if domain is not _UNSET and domain is not None else None
         previews = []
         for key in keys:
             value = self.previews.get(key)
@@ -487,8 +507,10 @@ class EmailSession:
         for account in all_members.members:
             if account.email is not None and not account.exclusion:
                 buckets.setdefault(email_domain(account.email), []).append(account)
-        domains = [dict(domain=name, **selection_counts(select_many(members, tags, name)))
-                   for name, members in sorted(buckets.items())]
+        domain_choices = [dict(domain=name, **selection_counts(select_many(members, tags, name)))
+                          for name, members in sorted(buckets.items())]
+        if multiple_domains and domain is not None and not set(domain) <= buckets.keys():
+            raise ExportError("所选邮箱后缀不在当前标签中，请刷新后重新选择。", "selection_invalid")
         picked = select_many(all_members.members, tags, domain)
         # Expiry cannot be extended by repeatedly previewing the same tag list.
         expires = min(p[1] for p in previews)
@@ -496,7 +518,11 @@ class EmailSession:
             raise ExportError("标签预览已失效，请刷新后重新选择。", "preview_expired")
         key = self.combined_key = secrets.token_hex(32)
         self.previews[key] = (tags, expires, self.fingerprint(picked), domain)
-        return dict(key=key, tagCount=len(tags), domain=domain, domains=domains, **selection_counts(picked))
+        result = dict(key=key, tagCount=len(tags), domain=domain,
+                      domains=domain_choices, **selection_counts(picked))
+        if multiple_domains:
+            result["selectedDomains"] = list(domain) if domain is not None else None
+        return result
 
     def resolve(self, key):
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):

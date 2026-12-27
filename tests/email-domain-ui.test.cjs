@@ -14,6 +14,7 @@ function counts(members, emails, apiKeys = 0, invalid = 0, duplicates = 0) {
 
 const outlook = {domain: 'outlook.com', ...counts(3, 2, 0, 0, 1)};
 const nested = {domain: 'mail.outlook.com', ...counts(1, 1)};
+const hotmail = {domain: 'hotmail.com', ...counts(2, 1, 0, 0, 1)};
 
 function items(version = 'old', withOutlook = true) {
   const domains = withOutlook ? [outlook, nested] : [nested];
@@ -21,17 +22,21 @@ function items(version = 'old', withOutlook = true) {
     {key: version + '-protected', choiceId: 'first-tag', label: '需要重新授权',
       ...counts(8, 5, 1, 1, 1), cleanup: true, domains},
     {key: version + '-custom', choiceId: 'second-tag', label: customLabel,
-      ...counts(4, 3), domains: [...domains, {domain: syntheticDomain, ...counts(1, 1)}]},
+      ...counts(4, 3), domains: [...domains, hotmail, {domain: syntheticDomain, ...counts(1, 1)}]},
     {key: version + '-untagged', choiceId: 'untagged', label: '无标签账号',
       ...counts(1, 1), domains: [{domain: 'example.com', ...counts(1, 1)}]}
   ];
 }
 
-function preview({keys, domain}) {
-  const domains = [outlook, nested, {domain: 'example.com', ...counts(1, 1)}];
+function preview({keys, domains: selectedDomains}) {
+  const domains = [outlook, hotmail, nested, {domain: 'example.com', ...counts(1, 1)}];
   return {
-    key: 'verified:' + keys.join('+') + ':' + (domain ?? 'all'), domain, domains, tagCount: keys.length,
-    ...(domain ? domains.find(entry => entry.domain === domain)
+    key: 'verified:' + keys.join('+') + ':' + (selectedDomains?.join('+') ?? 'all'),
+    selectedDomains, domains, tagCount: keys.length,
+    ...(selectedDomains
+      ? selectedDomains.length === 1
+        ? domains.find(entry => entry.domain === selectedDomains[0])
+        : counts(5, 3, 0, 0, 2)
       : keys.length === 1 ? counts(8, 5, 1, 1, 1) : counts(9, 6, 1, 1, 1))
   };
 }
@@ -47,14 +52,12 @@ function element() {
   let html = '';
   return {
     checked: false, disabled: false, hidden: false, value: '', children: [],
-    get options() { return this.children; },
     get textContent() { return content; },
     set textContent(text) { content = text; html = ''; },
     get innerHTML() { return html; },
     set innerHTML(value) { html = value; content = ''; },
     append(...children) { this.children.push(...children); },
     focus() {},
-    add(option) { this.children.push(option); },
     replaceChildren(...children) {
       this.children = children;
       this.value = children[0]?.value ?? '';
@@ -92,12 +95,13 @@ function harness(handlers = {}) {
     modal(title, body, buttons) {
       assert.equal(title, '按标签导出邮箱');
       for (const [, id, attrs] of (body + buttons).matchAll(/\bid="(email\w+)"([^>]*)/g)) {
-        nodes.set(id, Object.assign(element(), {hidden: /\bhidden\b/.test(attrs), disabled: /\bdisabled\b/.test(attrs)}));
+        nodes.set(id, Object.assign(element(), {
+          hidden: /\bhidden\b/.test(attrs), disabled: /\bdisabled\b/.test(attrs), checked: /\bchecked\b/.test(attrs)
+        }));
       }
       nodes.get('emailFormat').value = 'emails';
       dialog.open = true;
     },
-    Option: function (text, value) { Object.assign(this, {text, value}); },
     api: async (action, args, mode) => {
       const copy = JSON.parse(JSON.stringify(args));
       calls.push({action, args: copy, mode});
@@ -113,8 +117,9 @@ function harness(handlers = {}) {
   };
   const {run} = vm.runInNewContext(source + '\ntagEmailDialog', context);
   const tags = () => nodes.get('emailTag').children;
+  const domainChoices = () => nodes.get('emailDomain').children;
   return {
-    calls, dialog, downloads, tags, get: id => nodes.get(id), run,
+    calls, dialog, downloads, tags, domainChoices, get: id => nodes.get(id), run,
     async openList() { await run('tagEmails'); await run('emailTags'); },
     async preview() { assert.equal(nodes.get('emailPreviewButton').disabled, false); await run('emailPreview'); },
     check(index, checked = true) {
@@ -124,6 +129,21 @@ function harness(handlers = {}) {
       node.onchange();
     },
     checked() { return tags().map(label => label.children[0].checked); },
+    checkDomain(value, checked = true) {
+      const [node] = domainChoices().find(label => label.children[0].value === value).children;
+      assert.equal(node.disabled, false);
+      node.checked = checked;
+      node.onchange();
+    },
+    allDomains(checked = true) {
+      const node = nodes.get('emailDomainAll');
+      assert.equal(node.disabled, false);
+      node.checked = checked;
+      node.onchange();
+    },
+    checkedDomains() {
+      return domainChoices().map(label => label.children[0]).filter(node => node.checked).map(node => node.value);
+    },
     choose(id, value) {
       const node = nodes.get(id);
       assert.equal(node.disabled, false);
@@ -139,22 +159,22 @@ function harness(handlers = {}) {
   };
 }
 
-test('checkbox labels and domain options are text, and overlapping selections use verified union counts', async () => {
+test('checkbox labels are text, and multiple tags and suffixes use verified union counts', async () => {
   const ui = harness();
   await ui.openList();
   assert.deepEqual(ui.tags().map(label => label.children[1].textContent), ['需要重新授权', customLabel, '无标签账号']);
   assert.ok(ui.tags().every(label => label.children[1].innerHTML === ''));
   assert.equal(ui.get('emailDomain').hidden, true);
-  assert.equal(ui.get('emailDomainLabel').hidden, true);
+  assert.equal(ui.get('emailDomainGroup').hidden, true);
   ui.check(0);
   ui.check(1);
   assert.match(ui.get('emailSelectionCount').textContent, /已选 2 个标签/);
-  const domains = ui.get('emailDomain');
-  assert.equal(domains.hidden, false);
-  assert.equal(ui.get('emailDomainLabel').hidden, false);
-  assert.equal(domains.value, '');
-  assert.deepEqual(domains.children.map(child => child.text),
-    ['全部邮箱域名', '@' + syntheticDomain, '@mail.outlook.com', '@outlook.com']);
+  assert.equal(ui.get('emailDomain').hidden, false);
+  assert.equal(ui.get('emailDomainGroup').hidden, false);
+  assert.equal(ui.get('emailDomainAll').checked, true);
+  assert.deepEqual(ui.domainChoices().map(label => label.children[1].textContent),
+    ['@' + syntheticDomain, '@hotmail.com', '@mail.outlook.com', '@outlook.com']);
+  assert.ok(ui.domainChoices().every(label => label.children[1].innerHTML === ''));
   assert.equal(ui.get('emailPreview').hidden, true);
   assert.equal(ui.get('emailConsent').disabled, true);
   await ui.run('emailTxt');
@@ -162,20 +182,32 @@ test('checkbox labels and domain options are text, and overlapping selections us
 
   await ui.preview();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'emailPreview', args: {keys: ['old-protected', 'old-custom'], domain: null, confirm: 'preview-tag-export'}, mode: undefined
+    action: 'emailPreview', args: {keys: ['old-protected', 'old-custom'], domains: null, confirm: 'preview-tag-export'}, mode: undefined
   });
   assert.match(ui.get('emailPreview').innerHTML, /所选标签内账号（去重）:9\n可导出邮箱（去重）:6/);
   assert.doesNotMatch(ui.get('emailPreview').innerHTML, /<svg|<img|@/);
-  assert.ok(domains.children.some(child => child.text === '@outlook.com（2）'));
+  assert.ok(ui.domainChoices().some(label => label.children[1].textContent === '@outlook.com（2）'));
 
   ui.consent();
-  ui.choose('emailDomain', 'outlook.com');
+  ui.checkDomain('outlook.com');
   assert.equal(ui.get('emailConsent').checked, false);
   assert.equal(ui.get('emailDownload').disabled, true);
   assert.equal(ui.get('emailPreview').hidden, true);
   await ui.preview();
-  assert.equal(ui.calls.at(-1).args.domain, 'outlook.com');
-  assert.match(ui.get('emailPreview').innerHTML, /域名内账号（去重）:3\n可导出邮箱（去重）:2/);
+  assert.deepEqual(ui.calls.at(-1).args.domains, ['outlook.com']);
+  assert.match(ui.get('emailPreview').innerHTML, /所选域名内账号（去重）:3\n可导出邮箱（去重）:2/);
+  ui.consent();
+  ui.checkDomain('hotmail.com');
+  assert.equal(ui.get('emailDomainAll').checked, false);
+  assert.deepEqual(ui.checkedDomains(), ['hotmail.com', 'outlook.com']);
+  assert.equal(ui.get('emailConsent').checked, false);
+  assert.equal(ui.get('emailPreview').hidden, true);
+  await ui.preview();
+  assert.deepEqual(ui.calls.at(-1).args, {
+    keys: ['old-protected', 'old-custom'], domains: ['hotmail.com', 'outlook.com'], confirm: 'preview-tag-export'
+  });
+  assert.match(ui.get('emailPreview').innerHTML, /所选域名内账号（去重）:5\n可导出邮箱（去重）:3/);
+  assert.match(ui.get('emailPreview').innerHTML, /重复邮箱:2/);
   ui.consent();
   ui.choose('emailFormat', 'credentials');
   assert.equal(ui.get('emailConsent').checked, false);
@@ -184,25 +216,27 @@ test('checkbox labels and domain options are text, and overlapping selections us
 
   ui.consent();
   ui.check(1, false);
-  assert.equal(domains.value, 'outlook.com');
+  assert.deepEqual(ui.checkedDomains(), ['outlook.com']);
+  assert.match(ui.get('emailStatus').textContent, /原选中的 1 个邮箱后缀已不在所选标签中/);
   assert.equal(ui.get('emailConsent').checked, false);
   assert.equal(ui.get('emailConsent').disabled, true);
   assert.equal(ui.get('emailPreview').hidden, true);
 });
 
-test('refresh retains surviving selections by choiceId and reports disappearing labels and domain', async () => {
+test('refresh retains surviving suffixes and never widens an explicit scope when they all disappear', async () => {
   let catalog = items();
   const ui = harness({emailTags: () => ({items: catalog})});
   await ui.openList();
   ui.check(0);
   ui.check(1);
-  ui.choose('emailDomain', 'outlook.com');
+  ui.checkDomain('outlook.com');
+  ui.checkDomain('mail.outlook.com');
   await ui.preview();
   ui.consent();
   catalog = items('fresh');
   await ui.run('emailTags');
   assert.deepEqual(ui.checked(), [true, true, false]);
-  assert.equal(ui.get('emailDomain').value, 'outlook.com');
+  assert.deepEqual(ui.checkedDomains(), ['mail.outlook.com', 'outlook.com']);
   assert.equal(ui.get('emailConsent').checked, false);
   assert.equal(ui.get('emailStatus').textContent, '');
   await ui.run('emailTxt');
@@ -214,16 +248,35 @@ test('refresh retains surviving selections by choiceId and reports disappearing 
   catalog = items('newest', false).filter(item => item.choiceId !== 'second-tag');
   await ui.run('emailTags');
   assert.deepEqual(ui.checked(), [true, false]);
-  assert.equal(ui.get('emailDomain').value, '');
+  assert.deepEqual(ui.checkedDomains(), ['mail.outlook.com']);
+  assert.equal(ui.get('emailDomainAll').checked, false);
   assert.equal(ui.get('emailConsent').checked, false);
   assert.match(ui.get('emailStatus').textContent, /原选中的 1 个标签已不在列表中/);
-  assert.match(ui.get('emailStatus').textContent, /原邮箱域名已不在所选标签中，已改为全部域名，请重新核对。/);
+  assert.match(ui.get('emailStatus').textContent, /原选中的 1 个邮箱后缀已不在所选标签中/);
   await ui.run('emailTxt');
   assert.equal(ui.calls.at(-1).action, 'emailTags');
   await ui.preview();
+  assert.deepEqual(ui.calls.at(-1).args.domains, ['mail.outlook.com']);
+  ui.consent();
+
+  catalog = items('latest').filter(item => item.choiceId !== 'second-tag').map(item => ({
+    ...item, domains: item.domains.filter(entry => entry.domain !== 'mail.outlook.com')
+  }));
+  await ui.run('emailTags');
+  assert.deepEqual(ui.checkedDomains(), []);
+  assert.equal(ui.get('emailDomainAll').checked, false);
+  assert.match(ui.get('emailStatus').textContent, /请重新选择邮箱后缀/);
+  assert.equal(ui.get('emailPreviewButton').disabled, true);
+  assert.equal(ui.get('emailDownload').disabled, true);
+  await ui.run('emailPreview');
+  await ui.run('emailTxt');
+  assert.equal(ui.calls.at(-1).action, 'emailTags');
+  ui.allDomains();
+  await ui.preview();
+  assert.equal(ui.calls.at(-1).args.domains, null);
   ui.consent();
   await ui.run('emailTxt');
-  assert.equal(ui.calls.at(-1).args.key, 'verified:newest-protected:all');
+  assert.equal(ui.calls.at(-1).args.key, 'verified:latest-protected:all');
 });
 
 test('select all includes untagged, clearing invalidates consent, and the 100-tag limit preserves manual choices', async () => {
@@ -273,14 +326,19 @@ test('cleanup is limited to a single complete protected tag and uses the origina
   await ui.run('emailCleanup');
 
   ui.check(1, false);
-  ui.choose('emailDomain', 'outlook.com');
+  ui.checkDomain('outlook.com');
   await ui.run('emailCleanupPreview');
   await ui.run('emailCleanup');
   assert.equal(ui.get('emailCleanupSection').hidden, true);
   assert.equal(ui.get('emailCleanupConfirm').hidden, true);
   assert.equal(ui.calls.at(-1).action, 'emailTags');
 
-  ui.choose('emailDomain', '');
+  ui.checkDomain('mail.outlook.com');
+  assert.equal(ui.get('emailCleanupSection').hidden, true);
+  await ui.run('emailDomainClear');
+  assert.equal(ui.get('emailCleanupSection').hidden, true);
+  ui.allDomains();
+  assert.equal(ui.get('emailCleanupSection').hidden, false);
   await ui.preview();
   await ui.run('emailCleanupPreview');
   await ui.run('emailCleanup');
@@ -288,27 +346,70 @@ test('cleanup is limited to a single complete protected tag and uses the origina
 });
 
 test('both download formats use the confirmed union key and retain download isolation', async () => {
-  for (const [format, domain, action, confirm] of [
-    ['emails', 'outlook.com', 'emailTxt', 'export-real-emails'],
-    ['credentials', 'mail.outlook.com', 'emailCredentialsTxt', 'export-account-credentials'],
+  for (const [format, domains, action, confirm] of [
+    ['emails', ['hotmail.com', 'outlook.com'], 'emailTxt', 'export-real-emails'],
+    ['credentials', ['hotmail.com', 'mail.outlook.com'], 'emailCredentialsTxt', 'export-account-credentials'],
     ['emails', null, 'emailTxt', 'export-real-emails']
   ]) {
     const ui = harness();
     await ui.openList();
     ui.check(0);
     ui.check(1);
-    if (domain) ui.choose('emailDomain', domain);
+    for (const domain of domains ?? []) ui.checkDomain(domain);
     await ui.preview();
     ui.choose('emailFormat', format);
     ui.consent();
     await ui.run('emailTxt');
     assert.deepEqual(ui.calls.at(-1), {
-      action, args: {key: 'verified:old-protected+old-custom:' + (domain ?? 'all'), confirm}, mode: 'download'
+      action, args: {key: 'verified:old-protected+old-custom:' + (domains?.join('+') ?? 'all'), confirm}, mode: 'download'
     });
     assert.equal(ui.downloads.length, 1);
     assert.equal(ui.dialog.open, false);
     assert.equal(ui.get('emailDomain'), undefined);
   }
+});
+
+test('clearing suffixes stays empty and explicitly opting into all domains resets consent', async () => {
+  const ui = harness();
+  await ui.openList();
+  ui.check(0);
+  await ui.preview();
+  ui.consent();
+  await ui.run('emailDomainClear');
+  assert.deepEqual(ui.checkedDomains(), []);
+  assert.equal(ui.get('emailDomainAll').checked, false);
+  assert.equal(ui.get('emailConsent').checked, false);
+  assert.equal(ui.get('emailPreviewButton').disabled, true);
+  assert.equal(ui.get('emailDownload').disabled, true);
+  const calls = ui.calls.length;
+  await ui.run('emailPreview');
+  await ui.run('emailTxt');
+  assert.equal(ui.calls.length, calls);
+  ui.checkDomain('outlook.com');
+  await ui.preview();
+  ui.consent();
+  ui.checkDomain('outlook.com', false);
+  assert.equal(ui.get('emailDomainAll').checked, false);
+  assert.equal(ui.get('emailPreviewButton').disabled, true);
+  ui.allDomains();
+  assert.equal(ui.get('emailPreviewButton').disabled, false);
+  assert.equal(ui.get('emailDownload').disabled, true);
+  await ui.preview();
+  assert.equal(ui.calls.at(-1).args.domains, null);
+  ui.allDomains(false);
+  assert.equal(ui.get('emailPreviewButton').disabled, true);
+});
+
+test('a preview for different suffixes cannot be confirmed', async () => {
+  const ui = harness({emailPreview: args => ({...preview(args), selectedDomains: null})});
+  await ui.openList();
+  ui.check(0);
+  ui.checkDomain('outlook.com');
+  await ui.preview();
+  assert.equal(ui.get('emailPreview').hidden, true);
+  assert.equal(ui.get('emailConsent').disabled, true);
+  assert.equal(ui.get('emailDownload').disabled, true);
+  assert.match(ui.get('emailStatus').textContent, /当前选择已失效/);
 });
 
 test('an expired preview or download blocks consent and requires refreshed catalog keys', async () => {
@@ -370,24 +471,26 @@ test('a closed request cannot overwrite the reopened catalog, preview, or downlo
   const postPreviewList = ui.openList();
   await Promise.resolve();
   assert.equal(listCount, 2);
-  pendingPreview.resolve(preview({keys: ['fresh-protected'], domain: null}));
+  pendingPreview.resolve(preview({keys: ['fresh-protected'], domains: null}));
   await Promise.all([oldPreview, postPreviewList]);
   assert.equal(ui.get('emailPreview').hidden, true);
   assert.equal(ui.get('emailConsent').disabled, true);
 
   ui.check(0);
-  ui.choose('emailDomain', 'outlook.com');
+  ui.checkDomain('outlook.com');
   await ui.preview();
   ui.consent();
   const oldDownload = ui.run('emailTxt');
   ui.dialog.close();
   await ui.openList();
   ui.check(0);
-  assert.equal(ui.get('emailDomain').value, '');
+  assert.deepEqual(ui.checkedDomains(), []);
+  assert.equal(ui.get('emailDomainAll').checked, true);
   assert.equal(ui.get('emailConsent').checked, false);
   download.resolve({blob: {size: 1}, headers: {get: () => null}});
   await oldDownload;
   assert.equal(ui.dialog.open, true);
-  assert.equal(ui.get('emailDomain').value, '');
+  assert.deepEqual(ui.checkedDomains(), []);
+  assert.equal(ui.get('emailDomainAll').checked, true);
   assert.deepEqual(ui.downloads, []);
 });
