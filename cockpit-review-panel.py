@@ -1335,6 +1335,7 @@ def email_action(exporter, session, args):
     act = args["act"]
     required = {
         "emailTags": "list-local-tags",
+        "emailPreview": "preview-tag-export",
         "emailTxt": "export-real-emails",
         "emailCredentialsTxt": "export-account-credentials",
         "emailCleanup": "clean-recovered-tag",
@@ -1347,9 +1348,11 @@ def email_action(exporter, session, args):
         try:
             if act == "emailTags":
                 return session.list_items(exporter["read_cockpit"]())
+            if act == "emailPreview":
+                return session.preview(args.get("keys"), args.get("domain"))
             tag, picked = session.resolve(args.get("key"))
-            if act == "emailCleanup" and picked.domain is not None:
-                raise exporter["ExportError"]("邮箱后缀筛选仅用于导出。清理标签请先选择全部后缀。", "selection_invalid")
+            if act == "emailCleanup" and (isinstance(tag, tuple) or picked.domain is not None):
+                raise exporter["ExportError"]("清理标签请只选一个标签和全部后缀。", "selection_invalid")
             if act == "emailTxt":
                 return exporter["email_bytes"](picked)
             if act == "emailCredentialsTxt":
@@ -1616,7 +1619,7 @@ def serve(auto_open, open_tag_emails=False):
                     with latch:
                         pending_preview[0] = dict(nonce=nonce, expected=expected, at=time.monotonic())
                     return self.send(200, dict(summary, nonce=nonce))
-                if act in ("emailTags", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
+                if act in ("emailTags", "emailPreview", "emailTxt", "emailCredentialsTxt", "emailCleanup"):
                     if act == "emailCleanup":
                         with latch:
                             need(not state["busy"], "评估或导出正在运行，请稍候。")

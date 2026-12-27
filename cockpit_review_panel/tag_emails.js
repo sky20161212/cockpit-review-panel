@@ -1,6 +1,8 @@
 // The local roster and its real tag names live only in this dialog.
 const tagEmailDialog = (() => {
- const actions = new Set(['tagEmails', 'emailTags', 'emailTxt', 'emailCleanupPreview', 'emailCleanupBack', 'emailCleanup'])
+ const actions = new Set(['tagEmails', 'emailTags', 'emailSelectAll', 'emailClear', 'emailPreview', 'emailTxt',
+  'emailCleanupPreview', 'emailCleanupBack', 'emailCleanup'])
+ const maxTags = 100
  const protectedLabels = new Set(['需要重新授权', '需要重新导入'])
  const errors = new Map([
   ['cli_missing', '未找到 Cockpit CLI。请在「检查环境」中查看状态。'],
@@ -28,9 +30,16 @@ const tagEmailDialog = (() => {
  let current = null
  let cleanupPending = false
  let startupHandled = false
+ let scopeRequest = Promise.resolve()
 
  function discard() {
-  if (current) current.items.clear()
+  if (current) {
+   current.items.clear()
+   current.inputs.clear()
+   current.selected.clear()
+   current.preview = null
+   current.domainCounts.clear()
+  }
   current = null
   if ($('emailStatus')) $('modal').replaceChildren()
  }
@@ -49,38 +58,53 @@ const tagEmailDialog = (() => {
   if (env.openTagEmails === true || requestedTagEmails) open()
  }
 
- function mayClean(item) {
-  return !$('emailDomain').value && env.writesEnabled && item?.cleanup === true && protectedLabels.has(item.label)
+ function cleanableItem(session) {
+  if (session.selected.size !== 1 || $('emailDomain').value || !env.writesEnabled || session.needsRefresh) return
+  const item = session.items.get(session.selected.values().next().value)
+  if (item?.cleanup === true && protectedLabels.has(item.label)) return item
  }
 
- function selectedScope(item) {
-  const key = $('emailDomain').value
-  return key ? item?.domains?.find(domain => domain.key === key) : item
+ function scopeApi(session, action, args) {
+  // Keep catalog and preview keys in order even if the dialog closes mid-request.
+  const request = scopeRequest.then(() => visible(session) ? api(action, args) : null)
+  scopeRequest = request.then(() => {}, () => {})
+  return request
  }
 
- function updateDomains(session, previousDomain) {
-  const item = session.items.get($('emailTag').value)
+ function updateDomains(session, previousDomain = $('emailDomain').value) {
+  const domains = new Set()
+  for (const key of session.selected) {
+   for (const {domain} of session.items.get(key).domains ?? []) domains.add(domain)
+  }
   const menu = $('emailDomain')
   menu.replaceChildren(new Option('全部邮箱域名', ''))
-  for (const domain of item?.domains ?? []) {
-   menu.add(new Option(`@${domain.domain}（${fmt(domain.emails)}）`, domain.key))
-   if (domain.domain === previousDomain) menu.value = domain.key
+  for (const domain of [...domains].sort()) {
+   const count = session.domainCounts.get(domain)
+   menu.add(new Option(count === undefined ? `@${domain}` : `@${domain}（${fmt(count)}）`, domain))
   }
-  $('emailDomainLabel').hidden = menu.hidden = !item
-  selectionChanged(session)
+  if (domains.has(previousDomain)) menu.value = previousDomain
+  $('emailDomainLabel').hidden = menu.hidden = !session.selected.size
+  return !!previousDomain && !domains.has(previousDomain)
  }
 
  function controls(session) {
-  const item = session.items.get($('emailTag').value)
-  const scope = selectedScope(item)
-  const busy = session.busy
-  $('emailTag').disabled = busy || !session.items.size
-  $('emailDomain').disabled = busy || !item?.domains?.length
-  $('emailFormat').disabled = busy || session.confirming || !scope?.emails
+  const {busy, confirming, needsRefresh, selected, preview} = session
+  const atLimit = selected.size >= maxTags
+  for (const [key, input] of session.inputs) {
+   input.checked = selected.has(key)
+   input.disabled = busy || (atLimit && !input.checked)
+  }
+  $('emailSelectAll').disabled = busy || session.items.size > maxTags || selected.size === session.items.size
+  $('emailClear').disabled = busy || !selected.size
+  $('emailSelectionCount').textContent = `已选 ${fmt(selected.size)} 个标签`
+  $('emailSelectionLimit').hidden = session.items.size <= maxTags
+  $('emailDomain').disabled = busy || $('emailDomain').options.length < 2
+  $('emailPreviewButton').disabled = busy || confirming || needsRefresh || !selected.size
   $('emailListButton').disabled = busy
-  $('emailConsent').disabled = busy || session.needsRefresh || !scope?.emails || session.confirming
+  $('emailConsent').disabled = busy || needsRefresh || !preview?.emails || confirming
+  $('emailFormat').disabled = $('emailConsent').disabled
   $('emailDownload').disabled = $('emailConsent').disabled || !$('emailConsent').checked
-  $('emailCleanupSection').hidden = !mayClean(item)
+  $('emailCleanupSection').hidden = !cleanableItem(session)
   $('emailCleanupStart').hidden = session.confirming
   $('emailCleanupStart').disabled = busy
   $('emailCleanupConfirm').hidden = !session.confirming
@@ -88,24 +112,94 @@ const tagEmailDialog = (() => {
   $('emailCleanupBack').disabled = busy
  }
 
- function selectionChanged(session) {
+ function resetPreview(session) {
+  session.preview = null
   session.confirming = false
+  $('emailPreview').replaceChildren()
+  $('emailPreview').hidden = true
   $('emailConsent').checked = false
-  const item = session.items.get($('emailTag').value)
-  const scope = selectedScope(item)
-  const preview = $('emailPreview')
-  preview.hidden = !scope
-  preview.textContent = ''
   $('emailCleanupScope').textContent = ''
-  if (scope) {
+ }
+
+ function resetDomainCounts(session) {
+  session.domainCounts.clear()
+  return updateDomains(session)
+ }
+
+ function selectionChanged(session, tagsChanged = false) {
+  resetPreview(session)
+  const status = $('emailStatus')
+  if (tagsChanged) {
+   status.textContent = resetDomainCounts(session)
+    ? '原邮箱域名已不在所选标签中，已改为全部域名，请重新核对。'
+    : ''
+  } else {
+   status.textContent = ''
+  }
+  if (session.needsRefresh) status.textContent += '请刷新标签列表后重新核对。'
+  controls(session)
+ }
+
+ function renderTags(session) {
+  const list = $('emailTag')
+  list.replaceChildren()
+  session.inputs.clear()
+  for (const item of session.items.values()) {
+   const label = document.createElement('label')
+   label.className = 'emailTagChoice'
+   const name = document.createElement('span')
+   name.textContent = item.label
+   const input = document.createElement('input')
+   input.type = 'checkbox'
+   input.onchange = () => {
+    if (input.checked) session.selected.add(item.key)
+    else session.selected.delete(item.key)
+    selectionChanged(session, true)
+   }
+   label.append(input, name)
+   list.append(label)
+   session.inputs.set(item.key, input)
+  }
+ }
+
+ async function previewSelection(session) {
+  const keys = [...session.selected]
+  if (!keys.length || session.needsRefresh || session.confirming) return
+  const domain = $('emailDomain').value || null
+  resetPreview(session)
+  session.busy = true
+  controls(session)
+  $('emailStatus').textContent = '正在核对所选范围…'
+  try {
+   const scope = await scopeApi(session, 'emailPreview', {keys, domain, confirm: 'preview-tag-export'})
+   if (!visible(session)) return
+   if (!scope?.key || scope.domain !== domain || scope.tagCount !== keys.length) {
+    throw Object.assign(new Error(), {code: 'selection_invalid'})
+   }
+   session.preview = scope
+   session.domainCounts = new Map(scope.domains.map(entry => [entry.domain, entry.emails]))
+   updateDomains(session)
+   const preview = $('emailPreview')
    preview.innerHTML = kv([
-    [$('emailDomain').value ? '域名内账号' : '标签内账号', fmt(scope.members)],
+    [domain ? '域名内账号（去重）' : '所选标签内账号（去重）', fmt(scope.members)],
     ['可导出邮箱（去重）', fmt(scope.emails)], ['跳过 API Key', fmt(scope.apiKeys)],
     ['缺少有效邮箱', fmt(scope.invalid)], ['重复邮箱', fmt(scope.duplicates)]
    ])
-   if (!scope.emails) preview.append('当前选择没有可导出的邮箱。')
+   preview.hidden = false
+   $('emailStatus').textContent = scope.emails ? '所选范围已核对。' : '当前选择没有可导出的邮箱。'
+  } catch (error) {
+   if (!visible(session)) return
+   resetPreview(session)
+   session.needsRefresh = ['selection_stale', 'selection_invalid', 'preview_expired'].includes(error?.code)
+   if (session.needsRefresh) resetDomainCounts(session)
+   $('emailStatus').textContent = errorText(error, '无法核对所选范围。')
+    + (session.needsRefresh ? '请刷新标签列表后重新核对。' : '请重试。')
+  } finally {
+   if (visible(session)) {
+    session.busy = false
+    controls(session)
+   }
   }
-  controls(session)
  }
 
  function formatChanged(session) {
@@ -122,16 +216,28 @@ const tagEmailDialog = (() => {
   if (offline || d?.demo || $('modal').open) return
   if (cleanupPending) return notify('上一次授权核验仍在进行，请稍后再打开。')
   discard()
-  const session = current = {items: new Map(), busy: false, confirming: false, needsRefresh: false}
+  const session = current = {
+   items: new Map(), inputs: new Map(), selected: new Set(), preview: null, domainCounts: new Map(),
+   busy: false, confirming: false, needsRefresh: false
+  }
   const body = `
-   <p>从本机当前名册选择标签和邮箱域名，按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
+   <p>从本机名册勾选标签，合并账号并按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
    <div id="emailTools">
     <div class="inline">${btn('emailTags','查看本机真实标签','eye','btn tiny','id="emailListButton"')}</div>
     <div id="emailPicker" hidden>
-     <label for="emailTag">选择标签</label>
-     <select id="emailTag"><option value="">请选择一个标签</option></select>
+     <fieldset id="emailTagGroup">
+      <legend>选择标签</legend>
+      <div class="inline emailTagToolbar">
+       ${btn('emailSelectAll','全选','','btn tiny','id="emailSelectAll"')}
+       ${btn('emailClear','清空','','btn tiny','id="emailClear"')}
+       <span id="emailSelectionCount" aria-live="polite"></span>
+      </div>
+      <p id="emailSelectionLimit" hidden>每次最多选择 ${maxTags} 个标签，请逐项勾选。</p>
+      <div id="emailTag"></div>
+     </fieldset>
      <label id="emailDomainLabel" for="emailDomain" hidden>邮箱域名</label>
      <select id="emailDomain" hidden disabled><option value="">全部邮箱域名</option></select>
+     <div class="inline emailPreviewActions">${btn('emailPreview','核对所选范围','ok','btn tiny','id="emailPreviewButton" disabled')}</div>
      <div id="emailPreview" hidden></div>
      <label for="emailFormat">导出格式</label>
      <select id="emailFormat" disabled>
@@ -154,7 +260,6 @@ const tagEmailDialog = (() => {
     <p id="emailStatus" role="status"></p>
    </div>`
   modal('按标签导出邮箱', body, btn('close','关闭') + btn('emailTxt','下载 TXT','down','btn primary','id="emailDownload" disabled'))
-  $('emailTag').onchange = () => updateDomains(session)
   $('emailDomain').onchange = () => selectionChanged(session)
   $('emailFormat').onchange = () => formatChanged(session)
   $('emailConsent').onchange = () => controls(session)
@@ -162,42 +267,37 @@ const tagEmailDialog = (() => {
  }
 
  async function list(session, message = '') {
-  const menu = $('emailTag')
-  const item = session.items.get(menu.value)
-  const previousChoice = item?.choiceId
-  const previousDomain = selectedScope(item)?.domain
+  const previousChoices = new Set([...session.selected].map(key => session.items.get(key).choiceId))
+  const previousDomain = $('emailDomain').value
   session.busy = true
-  session.items.clear()
-  menu.replaceChildren(new Option('请选择一个标签', ''))
-  updateDomains(session)
+  resetPreview(session)
+  resetDomainCounts(session)
+  controls(session)
   $('emailStatus').textContent = message + '正在读取本机标签…'
   try {
-   const result = await api('emailTags', {confirm: 'list-local-tags'})
+   const result = await scopeApi(session, 'emailTags', {confirm: 'list-local-tags'})
    if (!visible(session)) return
-   for (const item of result.items) {
-    // Option sets its text as plain text, including any HTML in a custom name.
-    menu.add(new Option(item.label, item.key))
-    session.items.set(item.key, item)
-    if (previousChoice && item.choiceId === previousChoice) menu.value = item.key
-   }
+   session.items = new Map(result.items.map(item => [item.key, item]))
+   session.selected = new Set(result.items.filter(item => previousChoices.has(item.choiceId)).map(item => item.key))
    session.needsRefresh = false
+   renderTags(session)
+   const droppedDomain = updateDomains(session, previousDomain)
+   const missing = previousChoices.size - session.selected.size
    $('emailPicker').hidden = !session.items.size
-   $('emailStatus').textContent = message + (session.items.size ? '' : '当前名册没有可选标签。')
+   const status = $('emailStatus')
+   status.textContent = message + (session.items.size ? '' : '当前名册没有可选标签。')
+   if (missing) status.textContent += `原选中的 ${fmt(missing)} 个标签已不在列表中，请重新核对。`
+   if (droppedDomain) status.textContent += '原邮箱域名已不在所选标签中，已改为全部域名，请重新核对。'
   } catch (error) {
    if (!visible(session)) return
-   session.items.clear()
-   menu.replaceChildren()
-   $('emailPicker').hidden = true
+   session.needsRefresh = true
    $('emailStatus').textContent = message + errorText(error, '无法读取本机标签。') + '请刷新标签列表。'
   } finally {
    if (visible(session)) {
     session.busy = false
     $('emailListButton').textContent = '刷新标签列表'
-    updateDomains(session, previousDomain)
-    if (previousDomain && menu.value && !$('emailDomain').value) {
-     $('emailStatus').textContent += '原邮箱域名已不在此标签中，已改为全部域名，请重新核对。'
-    }
-    if (!message && session.items.size) menu.focus()
+    controls(session)
+    if (!message) session.inputs.values().next().value?.focus()
    }
   }
  }
@@ -220,7 +320,7 @@ const tagEmailDialog = (() => {
  }
 
  async function downloadTxt(session) {
-  const scope = selectedScope(session.items.get($('emailTag').value))
+  const scope = session.preview
   if (!scope?.emails || !$('emailConsent').checked || session.confirming || session.needsRefresh) return
   const credentials = $('emailFormat').value === 'credentials'
   const action = credentials ? 'emailCredentialsTxt' : 'emailTxt'
@@ -253,7 +353,8 @@ const tagEmailDialog = (() => {
   } catch (error) {
    if (visible(session)) {
     session.needsRefresh = true
-    $('emailConsent').checked = false
+    resetPreview(session)
+    resetDomainCounts(session)
     $('emailStatus').textContent = errorText(error, '导出失败。') + '请刷新标签列表，核对数量后重新确认。'
    }
   } finally {
@@ -265,14 +366,14 @@ const tagEmailDialog = (() => {
  }
 
  async function cleanup(session) {
-  const key = $('emailTag').value
-  if (!session.confirming || !mayClean(session.items.get(key)) || cleanupPending) return
+  const item = cleanableItem(session)
+  if (!session.confirming || !item || cleanupPending) return
   session.busy = cleanupPending = true
   controls(session)
   $('emailStatus').textContent = '正在核验授权并清理已恢复账号的所选标签…'
   let message
   try {
-   const r = await api('emailCleanup', {key, confirm: 'clean-recovered-tag'})
+   const r = await api('emailCleanup', {key: item.key, confirm: 'clean-recovered-tag'})
    message = `已核验 ${fmt(r.checked)} 个，已清理 ${fmt(r.cleared)} 个，仍需处理 ${fmt(r.stillRequired)} 个，证据不足 ${fmt(r.unverified)} 个，待处理 ${fmt(r.pending)} 个。请重新运行只读评估以更新快照。`
   } catch (error) {
    message = errorText(error, '未能确认清理结果。请核对当前列表，并重新运行只读评估。')
@@ -288,11 +389,20 @@ const tagEmailDialog = (() => {
   if (!session || !visible(session) || session.busy || offline || d?.demo) return
   switch (action) {
    case 'emailTags': return list(session)
+   case 'emailSelectAll':
+    if (session.items.size > maxTags || session.selected.size === session.items.size) return
+    session.selected = new Set(session.items.keys())
+    return selectionChanged(session, true)
+   case 'emailClear':
+    if (!session.selected.size) return
+    session.selected.clear()
+    return selectionChanged(session, true)
+   case 'emailPreview': return previewSelection(session)
    case 'emailTxt': return downloadTxt(session)
    case 'emailCleanup': return cleanup(session)
    case 'emailCleanupPreview': {
-    const item = session.items.get($('emailTag').value)
-    if (!mayClean(item)) return
+    const item = cleanableItem(session)
+    if (!item) return
     session.confirming = true
     $('emailConsent').checked = false
     $('emailCleanupScope').textContent = `确认核验带有「${item.label}」的账号，并从已恢复账号移除这个标签？`

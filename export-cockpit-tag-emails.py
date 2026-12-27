@@ -173,8 +173,15 @@ def email_domain(email):
 
 
 def select(accounts, tag, domain=None):
+    return select_many(accounts, tag if isinstance(tag, tuple) else (tag,), domain)
+
+
+def select_many(accounts, tags, domain=None):
+    """Union matching account identities before deduplicating email addresses."""
+    tags = set(tags)
     domain = normalize_domain(domain) if domain is not None else None
-    members = [a for a in accounts if (not a.tags if tag is None else tag in a.tags)]
+    members = list({a.identifier: a for a in accounts
+                    if (None in tags and not a.tags) or a.tags.intersection(tags)}.values())
     if domain is not None:
         members = [a for a in members if a.email is not None and not a.exclusion
                    and email_domain(a.email) == domain]
@@ -188,6 +195,11 @@ def select(accounts, tag, domain=None):
         tuple(members), tuple(unique[key] for key in sorted(unique)),
         counts["api_key"], counts["invalid"], counts[""] - len(unique), domain,
     )
+
+
+def selection_counts(pick):
+    return dict(members=len(pick.members), emails=len(pick.emails), apiKeys=pick.api_key_count,
+                invalid=pick.invalid_count, duplicates=pick.duplicate_count)
 
 
 def description(selection):
@@ -393,6 +405,7 @@ class EmailSession:
         self.previews = {}
         self.choice_ids = {}
         self._retired_choice_ids = set()
+        self.combined_key = None
 
     @staticmethod
     def fingerprint(pick):
@@ -402,6 +415,7 @@ class EmailSession:
 
     def list_items(self, accounts):
         self.previews.clear()
+        self.combined_key = None
         expires = time.monotonic() + 900
         groups = {None: []}
         for account in accounts:
@@ -445,6 +459,45 @@ class EmailSession:
             ))
         return dict(total=len(accounts), items=items)
 
+    def preview(self, keys, domain=None):
+        """Verify the selected tag union and issue one short-lived download consent."""
+        if self.combined_key is not None:
+            self.previews.pop(self.combined_key, None)
+            self.combined_key = None
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 100
+                or any(not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key) for key in keys)
+                or len(set(keys)) != len(keys)):
+            raise ExportError("请选择 1 至 100 个不同的标签。", "selection_invalid")
+        domain = normalize_domain(domain) if domain is not None else None
+        previews = []
+        for key in keys:
+            value = self.previews.get(key)
+            if value is None or time.monotonic() >= value[1]:
+                raise ExportError("标签预览已失效，请刷新后重新选择。", "preview_expired")
+            if isinstance(value[0], tuple) or value[3] is not None:
+                raise ExportError("请从当前标签列表选择标签。", "selection_invalid")
+            previews.append(value)
+        accounts = read_cockpit()
+        for tag, expires, signature, _ in previews:
+            if time.monotonic() >= expires or self.fingerprint(select(accounts, tag)) != signature:
+                raise ExportError("标签成员或邮箱已变化，请刷新后重新核对。", "selection_stale")
+        tags = tuple(sorted((p[0] for p in previews), key=lambda tag: (tag is not None, tag or "")))
+        all_members = select_many(accounts, tags)
+        buckets = {}
+        for account in all_members.members:
+            if account.email is not None and not account.exclusion:
+                buckets.setdefault(email_domain(account.email), []).append(account)
+        domains = [dict(domain=name, **selection_counts(select_many(members, tags, name)))
+                   for name, members in sorted(buckets.items())]
+        picked = select_many(all_members.members, tags, domain)
+        # Expiry cannot be extended by repeatedly previewing the same tag list.
+        expires = min(p[1] for p in previews)
+        if time.monotonic() >= expires:
+            raise ExportError("标签预览已失效，请刷新后重新选择。", "preview_expired")
+        key = self.combined_key = secrets.token_hex(32)
+        self.previews[key] = (tags, expires, self.fingerprint(picked), domain)
+        return dict(key=key, tagCount=len(tags), domain=domain, domains=domains, **selection_counts(picked))
+
     def resolve(self, key):
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
             raise ExportError("请选择一个有效标签。", "selection_invalid")
@@ -484,6 +537,10 @@ def self_test():
     check.assertEqual(select(accounts, "ab").emails, ("suffix@example.invalid",))
     check.assertEqual(select(accounts, "暂缓").members, ())
     check.assertEqual(select(accounts, None).emails, ("untagged@example.invalid",))
+    union = select_many(accounts, ("暂缓使用", "Ab", "Ab "))
+    check.assertEqual(union, pick)
+    check.assertEqual(select_many(accounts, ("Ab", None)).emails,
+                      ("One.Two+three-four@Example.invalid", "untagged@example.invalid"))
     check.assertEqual(dict(list_tags(accounts))["暂缓使用"], 4)
     check.assertEqual(safe_stem("CON/.."), "CON_")
     check.assertIsNone(valid_email("oops@example.invalid\nmail@example.invalid"))
@@ -544,6 +601,12 @@ def self_test():
     )
     other_session = EmailSession().list_items(accounts)
     check.assertNotEqual(first["items"][0]["choiceId"], other_session["items"][0]["choiceId"])
+    merged_session = EmailSession()
+    merged_items = {item["label"]: item for item in merged_session.list_items(accounts)["items"]}
+    with patch(f"{__name__}.read_cockpit", return_value=accounts):
+        merged = merged_session.preview([merged_items["暂缓使用"]["key"], merged_items["Ab"]["key"]])
+        check.assertEqual((merged["members"], merged["emails"], merged["tagCount"]), (4, 1, 2))
+        check.assertEqual(merged_session.resolve(merged["key"])[1], pick)
     key = next(item["key"] for item in reappeared["items"] if item["label"] == "暂缓使用")
     with patch(f"{__name__}.read_cockpit", return_value=accounts):
         check.assertEqual(preview.resolve(key), ("暂缓使用", pick))
