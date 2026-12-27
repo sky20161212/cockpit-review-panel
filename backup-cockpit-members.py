@@ -6,10 +6,13 @@ from pathlib import Path
 from runpy import run_path
 
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def capture(cli, cfg):
     """Whitelist non-secret account metadata only. No credentials, tokens or client payloads are exported."""
     load = run_path(str(Path(__file__).with_name("cockpit-api-service-stats.py")))["load_accounts"]
-    accounts = load(cli, "codex")
+    accounts = load(cli, "codex", background=True)
 
     def members():
         raw = json.loads(
@@ -19,6 +22,7 @@ def capture(cli, cfg):
                 check=True,
                 timeout=15,
                 encoding="utf-8",
+                creationflags=NO_WINDOW,
             ).stdout
         )
         return raw["members"] if isinstance(raw, dict) else raw

@@ -11,8 +11,11 @@ from contextlib import closing
 from pathlib import Path
 
 
-def load_accounts(cli: str, platform: str, *, timeout=None, background=False, strict=False):
-    """Read the CLI roster. GUI clients can opt into a bounded, console-free query."""
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def load_accounts(cli: str, platform: str, *, timeout=None, background=True, strict=False):
+    """Read the CLI roster without creating a console window in GUI/background callers."""
     p = subprocess.run(
         [cli, "account", "list", platform, "--json"],
         check=True,
@@ -20,7 +23,7 @@ def load_accounts(cli: str, platform: str, *, timeout=None, background=False, st
         text=True,
         encoding="utf-8",
         timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if background else 0,
+        creationflags=NO_WINDOW if background else 0,
     )
     payload = json.loads(p.stdout)
     accounts = payload.get("accounts", payload) if isinstance(payload, dict) else payload
@@ -75,6 +78,7 @@ def main():
                 capture_output=True,
                 encoding="utf-8",
                 timeout=15,
+                creationflags=NO_WINDOW,
             ).stdout
         )
         entries = raw["members"] if isinstance(raw, dict) else raw

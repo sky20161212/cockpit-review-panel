@@ -10,6 +10,9 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from runpy import run_path
 
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 ZONE = dt.timezone(dt.timedelta(hours=8))
 
 
@@ -23,7 +26,7 @@ def fmt(t):
 
 def capture(p):
     load = run_path(str(Path(__file__).with_name("cockpit-api-service-stats.py")))["load_accounts"]
-    meta = load(p.cli, "codex")
+    meta = load(p.cli, "codex", background=True)
     members = json.loads(
         subprocess.run(
             [p.cli, "api-service", "members", "--json"],
@@ -31,6 +34,7 @@ def capture(p):
             encoding="utf8",
             check=True,
             timeout=15,
+            creationflags=NO_WINDOW,
         ).stdout
     )
     if isinstance(members, dict):
