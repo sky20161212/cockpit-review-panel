@@ -1331,7 +1331,7 @@ def offline_file(path):
 
 
 def email_action(exporter, session, args):
-    """Only counts and tag names leave the preview. TXT bytes never enter history or the job state."""
+    """Only counts, tag names and domains leave previews. TXT bytes never enter history."""
     act = args["act"]
     required = {
         "emailTags": "list-local-tags",
@@ -1348,6 +1348,8 @@ def email_action(exporter, session, args):
             if act == "emailTags":
                 return session.list_items(exporter["read_cockpit"]())
             tag, picked = session.resolve(args.get("key"))
+            if act == "emailCleanup" and picked.domain is not None:
+                raise exporter["ExportError"]("邮箱后缀筛选仅用于导出。清理标签请先选择全部后缀。", "selection_invalid")
             if act == "emailTxt":
                 return exporter["email_bytes"](picked)
             if act == "emailCredentialsTxt":

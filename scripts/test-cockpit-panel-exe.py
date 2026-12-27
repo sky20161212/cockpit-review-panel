@@ -53,14 +53,23 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
         response = connection.getresponse()
         return response.status, response.headers, response.read()
 
-    def preview_key():
+    def preview():
         status, _, raw = post(act="emailTags", confirm="list-local-tags")
         if status != 200 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS):
             raise ValueError("Tag preview failed or exposed a private field")
         item = next(row for row in json.loads(raw)["items"] if row["label"] == "示例分组")
         if (item["members"], item["emails"], item["duplicates"], item["apiKeys"]) != (4, 2, 1, 1):
             raise ValueError("Unexpected tag statistics")
-        return item
+        domains = item["domains"]
+        if len(domains) != 1:
+            raise ValueError("Expected one complete domain for the synthetic tag")
+        domain = domains[0]
+        if (domain["domain"], domain["members"], domain["emails"], domain["duplicates"], domain["apiKeys"], domain["invalid"]) != (
+                "example.invalid", 3, 2, 1, 0, 0):
+            raise ValueError("Unexpected synthetic domain or filtered counts")
+        if domain["key"] == item["key"]:
+            raise ValueError("The domain and whole tag share an export key")
+        return item, domain
 
     def require_rejected(request):
         status, response_headers, raw = post(**request)
@@ -68,19 +77,23 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
                 or any(field in raw for field in PRIVATE_FIXTURE_FIELDS)):
             raise ValueError("A rejected export returned an attachment or private fields")
 
-    first, second = preview_key(), preview_key()
-    if first["choiceId"] != second["choiceId"] or first["key"] == second["key"]:
+    first, first_domain = preview()
+    second, second_domain = preview()
+    if (first["choiceId"] != second["choiceId"]
+            or len({first["key"], second["key"], first_domain["key"], second_domain["key"]}) != 4):
         raise ValueError("Refreshing tags did not preserve choices and rotate consent keys")
-    require_rejected(dict(act="emailTxt", confirm="export-real-emails", key=first["key"]))
-    request = dict(act="emailTxt", confirm="export-real-emails", key=second["key"])
-    status, response_headers, txt = post(**request)
-    if (status != 200 or response_headers.get("Content-Type") != "text/plain; charset=utf-8" or txt != EXPECTED_TXT
-            or response_headers.get("X-Cockpit-Export-Count") != "2"
-            or not re.fullmatch(r'attachment; filename="cockpit-emails-\d{8}-\d{6}-\d{6}\.txt"', response_headers.get("Content-Disposition", ""))):
-        raise ValueError("Incorrect packaged TXT")
-    require_rejected(request)
+    for stale, current in ((first, second), (first_domain, second_domain)):
+        require_rejected(dict(act="emailTxt", confirm="export-real-emails", key=stale["key"]))
+        request = dict(act="emailTxt", confirm="export-real-emails", key=current["key"])
+        status, response_headers, txt = post(**request)
+        if (status != 200 or response_headers.get("Content-Type") != "text/plain; charset=utf-8" or txt != EXPECTED_TXT
+                or response_headers.get("X-Cockpit-Export-Count") != "2"
+                or not re.fullmatch(r'attachment; filename="cockpit-emails-\d{8}-\d{6}-\d{6}\.txt"', response_headers.get("Content-Disposition", ""))):
+            raise ValueError("Incorrect packaged TXT")
+        require_rejected(request)
 
-    request = dict(act="emailCredentialsTxt", key=preview_key()["key"])
+    _, domain = preview()
+    request = dict(act="emailCredentialsTxt", key=domain["key"])
     require_rejected(request)
     require_rejected(dict(request, confirm="export-real-emails"))
     if invocations is not None and invocations.exists():
@@ -107,7 +120,8 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
         changed[1]["email"] = "different@example.invalid"
         try:
             roster.write_text(json.dumps(changed), encoding="ascii")
-            request["key"] = preview_key()["key"]
+            _, domain = preview()
+            request["key"] = domain["key"]
             status, response_headers, body = post(**request)
             if status != 400 or json.loads(body).get("code") != "selection_stale" or response_headers.get("Content-Disposition"):
                 raise ValueError("The actual native adapter did not reject mismatched roster identity")
@@ -117,7 +131,8 @@ def check_email_api(connection, headers, fixture=None, invocations=None, roster=
             roster.write_bytes(original)
         return
 
-    request["key"] = preview_key()["key"]
+    _, domain = preview()
+    request["key"] = domain["key"]
     original = fixture.read_bytes()
     conflicting = json.loads(original)
     conflicting["rows"][-1]["account_password"] = "synthetic-password-conflict"
@@ -249,9 +264,41 @@ def check_email_browser(url, output):
             page.locator("#emailListButton").click()
             page.locator("#emailTag").select_option(label="示例分组")
 
+        def select_domain():
+            tag_key = page.locator("#emailTag").input_value()
+            picker = page.locator("#emailDomain")
+            expect(picker).to_have_value("")
+            expect(picker.locator("option")).to_have_text(["全部邮箱域名", "@example.invalid（2）"])
+            page.locator("#emailConsent").check()
+            key, = picker.select_option(label="@example.invalid（2）")
+            if key == tag_key:
+                raise AssertionError("Domain selected the whole tag export key")
+            expect(page.locator("#emailConsent")).not_to_be_checked()
+            expect(page.locator("#emailDownload")).to_be_disabled()
+            return key
+
+        def refresh_domain(previous_domain_key):
+            previous_tag_key = page.locator("#emailTag").input_value()
+            page.locator("#emailListButton").click()
+            page.wait_for_function(
+                "old => {const key = document.getElementById('emailDomain').value; return key && key !== old}",
+                arg=previous_domain_key,
+            )
+            expect(page.locator("#emailTag option:checked")).to_have_text("示例分组")
+            expect(page.locator("#emailDomain option:checked")).to_have_text("@example.invalid（2）")
+            expect(page.locator("#emailConsent")).not_to_be_checked()
+            expect(page.locator("#emailDownload")).to_be_disabled()
+            tag_key = page.locator("#emailTag").input_value()
+            domain_key = page.locator("#emailDomain").input_value()
+            if len({previous_tag_key, previous_domain_key, tag_key, domain_key}) != 4:
+                raise AssertionError("Browser refresh failed to rotate distinct tag and domain export keys")
+            return domain_key
+
         def check_private_fields():
             body = page.locator("body").inner_text().encode("utf-8")
-            if any(field in body for field in PRIVATE_FIXTURE_FIELDS):
+            fixture_emails = (b"alpha@example.invalid", b"beta@example.invalid", b"skip@example.invalid")
+            if (any(email in body.lower() for email in fixture_emails)
+                    or any(field in body for field in PRIVATE_FIXTURE_FIELDS[1:])):
                 raise AssertionError("The browser displayed a private preview field")
 
         def download(kind, expected):
@@ -264,8 +311,9 @@ def check_email_browser(url, output):
         def reopen():
             page.locator("[data-act='tagEmails']").click()
             if (page.locator("#emailPicker").is_visible() or page.locator("#emailConsent").is_checked()
-                    or page.locator("#emailFormat").input_value() != "emails"):
-                raise AssertionError("Consent, mode or custom labels survived closing the dialog")
+                    or page.locator("#emailFormat").input_value() != "emails"
+                    or page.locator("#emailDomain").input_value() != ""):
+                raise AssertionError("Consent, mode, domain or custom labels survived closing the dialog")
 
         page.route("**/*", intercept)
         page.goto(url.geturl())
@@ -280,12 +328,9 @@ def check_email_browser(url, output):
         if page.locator("#emailCleanupSection").is_visible():
             raise AssertionError("Read-only session offered a write")
         page.locator("#emailTag").select_option(label="示例分组")
+        domain_key = select_domain()
         page.locator("#emailConsent").check()
-        previous_key = page.locator("#emailTag").input_value()
-        page.locator("#emailListButton").click()
-        page.wait_for_function("old => document.getElementById('emailTag').value !== '' && document.getElementById('emailTag').value !== old", arg=previous_key)
-        if page.locator("#emailTag option:checked").inner_text() != "示例分组" or page.locator("#emailConsent").is_checked():
-            raise AssertionError("Refresh lost the choice or retained stale consent")
+        email_key = refresh_domain(domain_key)
         page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-emails.png")
         download("emails", EXPECTED_TXT)
@@ -293,6 +338,7 @@ def check_email_browser(url, output):
             raise AssertionError("Missing email export count")
         reopen()
         preview()
+        rejected_credentials_key = select_domain()
 
         for mode in ("credentials", "emails", "credentials"):
             page.locator("#emailConsent").check()
@@ -307,11 +353,7 @@ def check_email_browser(url, output):
         if not page.locator("#emailConsent").is_disabled() or "private-error" in page.locator("body").inner_text():
             raise AssertionError("Failed export did not require refresh or exposed a raw diagnostic")
         page.screenshot(path=output / "export-error.png")
-        previous_key = page.locator("#emailTag").input_value()
-        page.locator("#emailListButton").click()
-        page.wait_for_function("old => document.getElementById('emailTag').value !== '' && document.getElementById('emailTag').value !== old", arg=previous_key)
-        if page.locator("#emailConsent").is_checked():
-            raise AssertionError("Retry refresh retained export consent")
+        credentials_key = refresh_domain(rejected_credentials_key)
         page.locator("#emailConsent").check()
         page.screenshot(path=output / "tag-credentials.png")
         download("accounts", EXPECTED_CREDENTIALS)
@@ -322,11 +364,12 @@ def check_email_browser(url, output):
         check_private_fields()
         reopen()
 
-        exports = [(call.get("act"), call.get("confirm")) for call in calls
-                   if call.get("act") in {"emailTxt", "emailCredentialsTxt", "emailCleanup"}]
-        if errors or exports != [("emailTxt", "export-real-emails"),
-                                 ("emailCredentialsTxt", "export-account-credentials"),
-                                 ("emailCredentialsTxt", "export-account-credentials")]:
+        exports = [call for call in calls if call.get("act") in {"emailTxt", "emailCredentialsTxt", "emailCleanup"}]
+        if errors or exports != [
+            dict(act="emailTxt", confirm="export-real-emails", key=email_key),
+            dict(act="emailCredentialsTxt", confirm="export-account-credentials", key=rejected_credentials_key),
+            dict(act="emailCredentialsTxt", confirm="export-account-credentials", key=credentials_key),
+        ]:
             raise AssertionError("Unexpected browser event")
         page.locator("#modal [data-act='close']").first.click()
         page.locator("[data-act='runtimeStatus']").first.click()
@@ -346,7 +389,7 @@ def check_email_browser(url, output):
         if errors or login_calls != expected_login_calls:
             raise AssertionError("Unexpected browser login preparation request")
         browser.close()
-    print("Verified packaged browser consent, private previews, both TXT formats and dialog reset.")
+    print("Verified packaged browser domain selection, consent, private previews, both TXT formats and dialog reset.")
     print("Verified packaged login list import, anonymous preview, reopen and confirmed clear.")
 
 

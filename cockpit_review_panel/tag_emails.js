@@ -14,10 +14,10 @@ const tagEmailDialog = (() => {
   ['credential_invalid', '本机账号资料格式异常。请在 Cockpit 中检查资料。'],
   ['credential_conflict', '同一邮箱存在相互冲突的账号资料。请先在 Cockpit 中核对。'],
   ['format_unsupported', '所选字段无法写入三列 TXT。请检查换行、分隔符和字段末尾的短横线。'],
-  ['selection_stale', '所选标签的账号范围已变化。'],
+  ['selection_stale', '所选账号范围已变化。'],
   ['preview_expired', '标签预览已过期。'],
   ['selection_invalid', '当前选择已失效。'],
-  ['empty_selection', '当前标签没有可导出的邮箱。'],
+  ['empty_selection', '当前选择没有可导出的邮箱。'],
   ['write_failed', '未能确认标签清理结果。请核对列表，并重新运行只读评估。'],
   ['export_failed', '未能生成 TXT。'],
   ['unsupported_account', '所选标签含不支持此操作的账号。'],
@@ -50,16 +50,35 @@ const tagEmailDialog = (() => {
  }
 
  function mayClean(item) {
-  return env.writesEnabled && item?.cleanup === true && protectedLabels.has(item.label)
+  return !$('emailDomain').value && env.writesEnabled && item?.cleanup === true && protectedLabels.has(item.label)
+ }
+
+ function selectedScope(item) {
+  const key = $('emailDomain').value
+  return key ? item?.domains?.find(domain => domain.key === key) : item
+ }
+
+ function updateDomains(session, previousDomain) {
+  const item = session.items.get($('emailTag').value)
+  const menu = $('emailDomain')
+  menu.replaceChildren(new Option('全部邮箱域名', ''))
+  for (const domain of item?.domains ?? []) {
+   menu.add(new Option(`@${domain.domain}（${fmt(domain.emails)}）`, domain.key))
+   if (domain.domain === previousDomain) menu.value = domain.key
+  }
+  $('emailDomainLabel').hidden = menu.hidden = !item
+  selectionChanged(session)
  }
 
  function controls(session) {
   const item = session.items.get($('emailTag').value)
+  const scope = selectedScope(item)
   const busy = session.busy
   $('emailTag').disabled = busy || !session.items.size
-  $('emailFormat').disabled = busy || session.confirming || !item?.emails
+  $('emailDomain').disabled = busy || !item?.domains?.length
+  $('emailFormat').disabled = busy || session.confirming || !scope?.emails
   $('emailListButton').disabled = busy
-  $('emailConsent').disabled = busy || session.needsRefresh || !item?.emails || session.confirming
+  $('emailConsent').disabled = busy || session.needsRefresh || !scope?.emails || session.confirming
   $('emailDownload').disabled = $('emailConsent').disabled || !$('emailConsent').checked
   $('emailCleanupSection').hidden = !mayClean(item)
   $('emailCleanupStart').hidden = session.confirming
@@ -73,17 +92,18 @@ const tagEmailDialog = (() => {
   session.confirming = false
   $('emailConsent').checked = false
   const item = session.items.get($('emailTag').value)
+  const scope = selectedScope(item)
   const preview = $('emailPreview')
-  preview.hidden = !item
+  preview.hidden = !scope
   preview.textContent = ''
   $('emailCleanupScope').textContent = ''
-  if (item) {
+  if (scope) {
    preview.innerHTML = kv([
-    ['标签内账号', fmt(item.members)], ['可导出邮箱（去重）', fmt(item.emails)],
-    ['跳过 API Key', fmt(item.apiKeys)], ['缺少有效邮箱', fmt(item.invalid)],
-    ['重复邮箱', fmt(item.duplicates)]
+    [$('emailDomain').value ? '域名内账号' : '标签内账号', fmt(scope.members)],
+    ['可导出邮箱（去重）', fmt(scope.emails)], ['跳过 API Key', fmt(scope.apiKeys)],
+    ['缺少有效邮箱', fmt(scope.invalid)], ['重复邮箱', fmt(scope.duplicates)]
    ])
-   if (!item.emails) preview.append('此标签没有可导出的邮箱。')
+   if (!scope.emails) preview.append('当前选择没有可导出的邮箱。')
   }
   controls(session)
  }
@@ -104,12 +124,14 @@ const tagEmailDialog = (() => {
   discard()
   const session = current = {items: new Map(), busy: false, confirming: false, needsRefresh: false}
   const body = `
-   <p>从本机当前名册选择一个标签，按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
+   <p>从本机当前名册选择标签和邮箱域名，按邮箱去重后导出 TXT。自定义标签名可能包含姓名、邮箱或团队名。</p>
    <div id="emailTools">
     <div class="inline">${btn('emailTags','查看本机真实标签','eye','btn tiny','id="emailListButton"')}</div>
     <div id="emailPicker" hidden>
      <label for="emailTag">选择标签</label>
      <select id="emailTag"><option value="">请选择一个标签</option></select>
+     <label id="emailDomainLabel" for="emailDomain" hidden>邮箱域名</label>
+     <select id="emailDomain" hidden disabled><option value="">全部邮箱域名</option></select>
      <div id="emailPreview" hidden></div>
      <label for="emailFormat">导出格式</label>
      <select id="emailFormat" disabled>
@@ -132,7 +154,8 @@ const tagEmailDialog = (() => {
     <p id="emailStatus" role="status"></p>
    </div>`
   modal('按标签导出邮箱', body, btn('close','关闭') + btn('emailTxt','下载 TXT','down','btn primary','id="emailDownload" disabled'))
-  $('emailTag').onchange = () => selectionChanged(session)
+  $('emailTag').onchange = () => updateDomains(session)
+  $('emailDomain').onchange = () => selectionChanged(session)
   $('emailFormat').onchange = () => formatChanged(session)
   $('emailConsent').onchange = () => controls(session)
   $('emailListButton').focus()
@@ -140,11 +163,13 @@ const tagEmailDialog = (() => {
 
  async function list(session, message = '') {
   const menu = $('emailTag')
-  const previousChoice = session.items.get(menu.value)?.choiceId
+  const item = session.items.get(menu.value)
+  const previousChoice = item?.choiceId
+  const previousDomain = selectedScope(item)?.domain
   session.busy = true
   session.items.clear()
   menu.replaceChildren(new Option('请选择一个标签', ''))
-  selectionChanged(session)
+  updateDomains(session)
   $('emailStatus').textContent = message + '正在读取本机标签…'
   try {
    const result = await api('emailTags', {confirm: 'list-local-tags'})
@@ -168,7 +193,10 @@ const tagEmailDialog = (() => {
    if (visible(session)) {
     session.busy = false
     $('emailListButton').textContent = '刷新标签列表'
-    selectionChanged(session)
+    updateDomains(session, previousDomain)
+    if (previousDomain && menu.value && !$('emailDomain').value) {
+     $('emailStatus').textContent += '原邮箱域名已不在此标签中，已改为全部域名，请重新核对。'
+    }
     if (!message && session.items.size) menu.focus()
    }
   }
@@ -192,8 +220,8 @@ const tagEmailDialog = (() => {
  }
 
  async function downloadTxt(session) {
-  const key = $('emailTag').value
-  if (!session.items.get(key)?.emails || !$('emailConsent').checked || session.confirming || session.needsRefresh) return
+  const scope = selectedScope(session.items.get($('emailTag').value))
+  if (!scope?.emails || !$('emailConsent').checked || session.confirming || session.needsRefresh) return
   const credentials = $('emailFormat').value === 'credentials'
   const action = credentials ? 'emailCredentialsTxt' : 'emailTxt'
   const confirm = credentials ? 'export-account-credentials' : 'export-real-emails'
@@ -201,7 +229,7 @@ const tagEmailDialog = (() => {
   controls(session)
   $('emailStatus').textContent = '正在生成 TXT…'
   try {
-   const {blob, headers} = await api(action, {key, confirm}, 'download')
+   const {blob, headers} = await api(action, {key: scope.key, confirm}, 'download')
    if (!visible(session)) return
    if (!blob.size) throw Object.assign(new Error(), {code: 'empty_selection'})
    const url = URL.createObjectURL(blob)

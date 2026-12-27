@@ -651,7 +651,7 @@ class ReviewTests(unittest.TestCase):
         expected = {TAGGED: (5, 2, 1, 1, 1), UNTAGGED: (1, 1, 0, 0, 0), RECOVERED: (1, 1, 0, 0, 0)}
         for label, item in items.items():
             with self.subTest(label=label):
-                self.assertEqual(set(item), {"label", "key", "choiceId", "cleanup", *fields})
+                self.assertEqual(set(item), {"label", "key", "choiceId", "cleanup", "domains", *fields})
                 self.assertRegex(item["key"], r"\A[0-9a-f]{64}\Z")
                 self.assertRegex(item["choiceId"], r"\A[A-Za-z0-9_-]{24}\Z")
                 self.assertIs(item["cleanup"], label == RECOVERED)

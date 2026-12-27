@@ -68,6 +68,7 @@ class Selection:
     api_key_count: int
     invalid_count: int
     duplicate_count: int
+    domain: str | None = None
 
     @property
     def signature(self):
@@ -157,8 +158,26 @@ def list_tags(accounts):
     return entries
 
 
-def select(accounts, tag):
+def normalize_domain(value):
+    """Canonical exact email domain; never interpret substrings or wildcard suffixes."""
+    if not isinstance(value, str):
+        raise ExportError("请选择有效的完整邮箱后缀，例如 outlook.com。", "selection_invalid")
+    domain = value.strip().removeprefix("@")
+    if not valid_email("x@" + domain):
+        raise ExportError("请选择有效的完整邮箱后缀，例如 outlook.com。", "selection_invalid")
+    return ".".join(label.encode("idna").decode("ascii") for label in domain.split(".")).lower()
+
+
+def email_domain(email):
+    return normalize_domain(email.rsplit("@", 1)[1])
+
+
+def select(accounts, tag, domain=None):
+    domain = normalize_domain(domain) if domain is not None else None
     members = [a for a in accounts if (not a.tags if tag is None else tag in a.tags)]
+    if domain is not None:
+        members = [a for a in members if a.email is not None and not a.exclusion
+                   and email_domain(a.email) == domain]
     members.sort(key=lambda a: a.identifier)
     unique = {}
     for account in members:
@@ -167,7 +186,7 @@ def select(accounts, tag):
     counts = Counter(a.exclusion for a in members)
     return Selection(
         tuple(members), tuple(unique[key] for key in sorted(unique)),
-        counts["api_key"], counts["invalid"], counts[""] - len(unique),
+        counts["api_key"], counts["invalid"], counts[""] - len(unique), domain,
     )
 
 
@@ -314,7 +333,7 @@ def credential_bytes(selection, rows):
 
 def export_credentials(selection, tag):
     result = credential_bytes(selection, read_credentials(selection))
-    current = select(read_cockpit(), tag)
+    current = select(read_cockpit(), tag, selection.domain)
     if EmailSession.fingerprint(current) != EmailSession.fingerprint(selection):
         raise ExportError("读取期间标签成员或邮箱已变化，请刷新后重新核对。", "selection_stale")
     return result
@@ -359,7 +378,7 @@ def write_txt(output_dir, tag, contents, credentials=False):
 
 def refresh_and_export(read, tag, before, output_dir, cancelled):
     accounts = read()
-    current = select(accounts, tag)
+    current = select(accounts, tag, before.domain)
     if current.signature != before.signature:
         return accounts, None
     if cancelled.is_set():
@@ -379,7 +398,7 @@ class EmailSession:
     def fingerprint(pick):
         # Bind the consent to exact members, addresses, exclusions and their label sets.
         rows = [(a.identifier, a.email, a.exclusion, sorted(a.tags)) for a in pick.members]
-        return hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode("ascii")).digest()
+        return hashlib.sha256(json.dumps([pick.domain, rows], ensure_ascii=True).encode("ascii")).digest()
 
     def list_items(self, accounts):
         self.previews.clear()
@@ -403,12 +422,26 @@ class EmailSession:
                     if choice_id not in self._retired_choice_ids and choice_id not in self.choice_ids.values():
                         break
                 self.choice_ids[tag] = choice_id
-            self.previews[key] = (tag, expires, self.fingerprint(picked))
+            self.previews[key] = (tag, expires, self.fingerprint(picked), None)
+            domains = []
+            domain_groups = {}
+            for account in picked.members:
+                if account.email is not None and not account.exclusion:
+                    domain_groups.setdefault(email_domain(account.email), []).append(account)
+            for domain, members in sorted(domain_groups.items()):
+                filtered = select(members, tag, domain)
+                domain_key = secrets.token_hex(32)
+                self.previews[domain_key] = (tag, expires, self.fingerprint(filtered), domain)
+                domains.append(dict(
+                    key=domain_key, domain=domain, members=len(filtered.members), emails=len(filtered.emails),
+                    apiKeys=filtered.api_key_count, invalid=filtered.invalid_count, duplicates=filtered.duplicate_count,
+                ))
             items.append(dict(
                 key=key, choiceId=choice_id, label=label_text(tag), members=count, emails=len(picked.emails),
                 apiKeys=picked.api_key_count, invalid=picked.invalid_count,
                 duplicates=picked.duplicate_count,
                 cleanup=tag in CLEANUP_TAGS and count > 0 and not picked.api_key_count,
+                domains=domains,
             ))
         return dict(total=len(accounts), items=items)
 
@@ -418,8 +451,8 @@ class EmailSession:
         preview = self.previews.pop(key, None)
         if not preview or time.monotonic() >= preview[1]:
             raise ExportError("标签预览已失效，请刷新后重新选择。", "preview_expired")
-        tag, expires, signature = preview
-        pick = select(read_cockpit(), tag)
+        tag, expires, signature, domain = preview
+        pick = select(read_cockpit(), tag, domain)
         if time.monotonic() >= expires or self.fingerprint(pick) != signature:
             raise ExportError("标签成员或邮箱已变化，请刷新后重新核对。", "selection_stale")
         return tag, pick
@@ -531,6 +564,7 @@ def main():
     action.add_argument("--untagged", action="store_true", help="导出无标签账号")
     action.add_argument("--self-test", action="store_true", help="运行离线自测")
     parser.add_argument("--output-dir", type=Path, help="设置保存目录，默认桌面上的 Cockpit标签导出")
+    parser.add_argument("--domain", help="仅导出标签内该完整邮箱域名，例如 outlook.com；省略则导出全部后缀")
     parser.add_argument("--format", choices=("emails", "credentials"), default="emails",
                         help="默认仅邮箱；credentials 为邮箱----密码----2FA密钥")
     parser.add_argument("--confirm-sensitive-export", action="store_true", help="确认将登录凭据保存到明文 TXT")
@@ -538,6 +572,8 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
+    if args.domain is not None and args.tag is None and not args.untagged:
+        parser.error("--domain 需与 --tag 或 --untagged 一起使用。")
     if args.self_test:
         self_test()
         return 0
@@ -554,7 +590,8 @@ def main():
             for tag, count in list_tags(accounts):
                 print(f"{count:4}  {label_text(tag)}")
         elif args.tag is not None or args.untagged:
-            picked = select(read_cockpit(), args.tag)
+            domain = normalize_domain(args.domain) if args.domain is not None else None
+            picked = select(read_cockpit(), args.tag, domain)
             folder = args.output_dir if args.output_dir is not None else default_output_dir()
             if args.format == "credentials":
                 result = export_credentials(picked, args.tag)
